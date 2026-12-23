@@ -9,9 +9,10 @@
 
 namespace {
 struct Placement {
-    ggml_backend_dev_t target = nullptr;
+    // The global CPU buffer type has a null device in b13368. Compare the
+    // selected device's actual buffer type, also rejecting CUDA host buffers.
+    ggml_backend_buffer_type_t expected;
     decltype(&ggml_backend_buffer_get_type) type;
-    decltype(&ggml_backend_buft_get_device) device;
     bool seen = false;
     bool wrong = false;
 };
@@ -22,7 +23,7 @@ bool observe(ggml_tensor * t, bool ask, void * data) {
     if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID ||
         t->op == GGML_OP_SSM_SCAN || t->op == GGML_OP_SSM_CONV) {
         p.seen = true;
-        if (!t->buffer || p.device(p.type(t->buffer)) != p.target) p.wrong = true;
+        if (!t->buffer || p.type(t->buffer) != p.expected) p.wrong = true;
     }
     return p.wrong;
 }
@@ -41,7 +42,7 @@ int generate(FILE * file) {
     BIND(base, ggml_backend_reg_dev_get);
     BIND(base, ggml_backend_dev_description);
     BIND(base, ggml_backend_buffer_get_type);
-    BIND(base, ggml_backend_buft_get_device);
+    BIND(base, ggml_backend_dev_buffer_type);
     BIND(lib, llama_backend_init);
     BIND(lib, llama_model_default_params);
     BIND(lib, llama_model_load_from_file_ptr);
@@ -90,7 +91,8 @@ int generate(FILE * file) {
     cp.n_ctx = 128;
     cp.n_batch = cp.n_ubatch = 64;
     cp.n_threads = cp.n_threads_batch = 1;
-    Placement placement{target, ggml_backend_buffer_get_type, ggml_backend_buft_get_device};
+    Placement placement{ggml_backend_dev_buffer_type(target), ggml_backend_buffer_get_type};
+    if (!placement.expected) return -5;
     cp.cb_eval = observe;
     cp.cb_eval_user_data = &placement;
     std::unique_ptr<llama_context, decltype(llama_free)> ctx(
