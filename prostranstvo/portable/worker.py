@@ -74,4 +74,10 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ImportError, ValueError) as error:
+        # Fixed category only. No path, input or exception text in the report.
+        print(json.dumps(["BLOCK", "worker-init" if isinstance(error, ImportError)
+                          else "worker-io" if isinstance(error, OSError) else "worker-format"]), flush=True)
+        raise SystemExit(2)

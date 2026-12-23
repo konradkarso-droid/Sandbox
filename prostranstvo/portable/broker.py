@@ -40,7 +40,8 @@ def execute(raw):
     reply = json.loads(out.decode("ascii"))
     if (type(reply) is list and len(reply) == 2 and reply[0] == "BLOCK"
             and reply[1] in ("private-read", "runtime-write", "process-probe", "loopback", "token",
-                             "socket", "child", "missing-canary", "write-probe", "platform")):
+                             "socket", "child", "missing-canary", "write-probe", "platform",
+                             "worker-init", "worker-io", "worker-format")):
         raise RuntimeError("probe-" + reply[1])
     if (type(reply) is not list or len(reply) != 2 or code != 0
             or reply[0] != "INT1" or not chain.integer(reply[1])):

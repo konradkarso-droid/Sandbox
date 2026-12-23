@@ -235,8 +235,8 @@ def start(stack, folder, job, sid, port, incoming, outgoing, desktop):
                     "SystemDrive": system.drive, "SystemRoot": system,
                     "TEMP": folder, "TMP": folder, "windir": system}
         env = c.create_unicode_buffer("".join(f"{name}={value}\0" for name, value in settings.items()) + "\0")
-        # SUSPENDED | UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | NO_WINDOW
-        flags = 0x4 | 0x400 | 0x80000 | 0x8000000
+        # SUSPENDED | UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS
+        flags = 0x4 | 0x400 | 0x80000 | 0x8
         for handle in handles:
             os.set_handle_inheritable(handle, True)
         try:
