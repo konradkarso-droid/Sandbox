@@ -9,6 +9,9 @@ and see which laws held. **Песочница для ИИ-агентов**: ло
 
 [English](#english) · [Русский](#русский)
 
+Для Windows x64 и Linux есть [отдельный проверяемый шаг Кузницы](prostranstvo/portable/README.md).
+В Windows он работает без WSL. Основная среда с моделью пока требует Linux.
+
 ## English
 
 The sandbox constrains the agent to the capabilities the executor grants
