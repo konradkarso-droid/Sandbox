@@ -39,6 +39,8 @@ jobs:
           if ($LASTEXITCODE) { throw "isolation check failed" }
           $result = '["INT1",7,[["MULTIPLY",3],["ADD",5]]]' | & $exe -I -S -B $entry --run
           if ($LASTEXITCODE -or $result -ne 'INT1 26') { throw "wrong result" }
+          $result = '["CALC1","ab*c+d-",[[12,3,5,2],[17,5,3,4]]]' | & $exe -I -S -B $entry --run
+          if ($LASTEXITCODE -or $result -ne 'CALC1 39 84') { throw "calculator mismatch" }
           Rename-Item .\image\portable\worker.py missing.py
           & $exe -I -S -B $entry --check
           if ($LASTEXITCODE -ne 2) { throw "unsafe fallback" }
@@ -63,6 +65,7 @@ jobs:
           set -euo pipefail
           python -I -S -B portable/broker.py --check
           test "$(echo '["INT1",7,[["MULTIPLY",3],["ADD",5]]]' | python -I -S -B portable/broker.py --run)" = "INT1 26"
+          test "$(echo '["CALC1","ab*c+d-",[[12,3,5,2],[17,5,3,4]]]' | python -I -S -B portable/broker.py --run)" = "CALC1 39 84"
           exe=$(command -v python)
           result=0
           PATH=/nonexistent "$exe" -I -S -B portable/broker.py --check || result=$?

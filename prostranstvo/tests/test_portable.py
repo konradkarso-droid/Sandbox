@@ -12,6 +12,37 @@ ORDER = b'["INT1",7,[["MULTIPLY",3],["ADD",5]]]'
 
 
 class PortableTest(unittest.TestCase):
+    def test_batch_is_one_process_without_oracles(self):
+        raw = b'["CALC1","ab*c+d-",[[12,3,5,2],[17,5,3,4]]]'
+        self.assertEqual(chain.apply(chain.decode(raw)), [39, 84])
+        with patch.object(sys, "platform", "linux"), patch("portable.broker.linux",
+                return_value=(0, b'["CALC1",[39,84]]')) as launch:
+            self.assertEqual(broker.execute(raw), [39, 84])
+            launch.assert_called_once_with(raw)
+        self.assertEqual(chain.apply(chain.decode(b'["CALC1","abc--",[[3,5,4]]]')), [2])
+        self.assertEqual(chain.apply(chain.decode(b'["CALC1","ab*cd**",[[100,-100,100,100]]]')), [-100000000])
+
+    def test_malformed_calculator_never_starts(self):
+        import json
+        cases = [(expr, [[1, 2, 3]]) for expr in
+                 ("", "ab+c", "+abc-", "ab-a+", "abd*+", "ab*c/", "ab c+", "abc+++", None)]
+        cases += [("ab*c+", rows) for rows in
+                  ([], [[1, 2]], [[1, 2, 3, 4]], [[1, 2, True]], [[1, 2, -101]], [[2, 3, 4]]*2,
+                   [[1, 2, 3.0]], [[i, 0, 0] for i in range(17)], [[[1, 2, 3], 5]])]
+        with patch.object(sys, "platform", "linux"), patch("portable.broker.linux") as launch:
+            for expr, rows in cases:
+                with self.subTest(expr=expr, rows=rows), self.assertRaises(ValueError):
+                    broker.execute(json.dumps(["CALC1", expr, rows]).encode())
+            launch.assert_not_called()
+
+    def test_calculator_reply_is_complete_and_typed(self):
+        raw = b'["CALC1","abc*+",[[1,2,3]]]'
+        for out in (b'["INT1",7]', b'["CALC1",7]', b'["CALC1",[7,8]]',
+                    b'["CALC1",[]]', b'["CALC1",[true]]', b'["CALC1",[1000001]]'):
+            with self.subTest(out=out), patch.object(sys, "platform", "linux"), \
+                    patch("portable.broker.linux", return_value=(0, out)), self.assertRaises(RuntimeError):
+                broker.execute(raw)
+
     def test_examples(self):
         for raw, expected in ((ORDER, 26),
                               (b'["INT1",7,[["SUBTRACT",10],["CLAMP",-1,3]]]', -1),
