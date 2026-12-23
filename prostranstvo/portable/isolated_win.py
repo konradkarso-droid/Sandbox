@@ -125,6 +125,68 @@ def profile():
             raise RuntimeError(f"profile-cleanup-{result & 0xffffffff:08x}")
 
 
+class Security(c.Structure):
+    _fields_ = [("length", DWORD), ("descriptor", PTR), ("inherit", w.BOOL)]
+
+
+def private_desktop(stack, label):
+    """Use disposable UI objects. Never change ACLs on the user's desktop."""
+    ui = c.WinDLL("user32", use_last_error=True)
+    station = api(ui, "GetProcessWindowStation", HANDLE)
+    set_station = api(ui, "SetProcessWindowStation", w.BOOL, HANDLE)
+    info = api(ui, "GetUserObjectInformationW", w.BOOL, HANDLE, c.c_int, PTR, DWORD, D)
+    make_station = api(ui, "CreateWindowStationW", HANDLE, w.LPCWSTR, DWORD, DWORD, PTR)
+    make_desktop = api(ui, "CreateDesktopW", HANDLE, w.LPCWSTR, PTR, PTR, DWORD, DWORD, PTR)
+    release_station = api(ui, "CloseWindowStation", w.BOOL, HANDLE)
+    release_desktop = api(ui, "CloseDesktop", w.BOOL, HANDLE)
+    convert = api(A, "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                  w.BOOL, w.LPCWSTR, DWORD, P, D)
+    token, size = HANDLE(), DWORD()
+    require(open_token(current(), 0x0008, c.byref(token)))
+    try:
+        user, address = c.create_string_buffer(4096), PTR()
+        require(get_token(token, 1, user, c.sizeof(user), c.byref(size)))  # TokenUser
+        require(sid_string(PTR.from_buffer(user), c.byref(address)))
+        try:
+            owner = c.wstring_at(address)
+        finally:
+            local_free(address)
+    finally:
+        close(token)
+
+    def security(mask):
+        # Only the launching account, SYSTEM and this single disposable package.
+        sddl = f"D:P(A;;GA;;;SY)(A;;GA;;;{owner})(A;;{mask};;;{label})S:(ML;;NW;;;LW)"
+        descriptor = PTR()
+        require(convert(sddl, 1, c.byref(descriptor), None))
+        stack.callback(local_free, descriptor)
+        return Security(c.sizeof(Security), descriptor, False)
+
+    original = station()
+    require(original)
+    flags = (DWORD * 3)()
+    require(info(original, 1, flags, c.sizeof(flags), c.byref(size)))  # UOI_FLAGS
+    name = "Forge" + uuid.uuid4().hex
+    # In a service session (including hosted CI) the inherited station is private
+    # to the service. Create a new, noninteractive station for this worker only.
+    visible = flags[2] & 1
+    if not visible:
+        attributes = security("0x20327")
+        fresh = make_station(name, 1, 0xF037F, c.byref(attributes))  # CWF_CREATE_ONLY
+        require(fresh)
+        stack.callback(release_station, fresh)
+        require(set_station(fresh))
+    try:
+        attributes = security("0x201c7")
+        desktop = make_desktop(name, None, None, 0, 0xF01FF, c.byref(attributes))
+        require(desktop)
+        stack.callback(release_desktop, desktop)
+    finally:
+        if not visible:
+            require(set_station(original))
+    return ("WinSta0" if visible else name) + "\\" + name
+
+
 def job_object(stack):
     job = make_job(None, None)
     require(job)
@@ -139,7 +201,7 @@ def job_object(stack):
     return job
 
 
-def start(stack, folder, job, sid, port, incoming, outgoing):
+def start(stack, folder, job, sid, port, incoming, outgoing, desktop):
     handles = (HANDLE * 2)(msvcrt.get_osfhandle(incoming), msvcrt.get_osfhandle(outgoing))
     attributes = (
         (0x20002, handles),                      # HANDLE_LIST
@@ -157,6 +219,8 @@ def start(stack, folder, job, sid, port, incoming, outgoing):
             require(update_attr(attrs, 0, key, c.byref(value), c.sizeof(value), None, None))
         info, proc = Startup(), Process()
         info.cb, info.attrs, info.flags = c.sizeof(info), c.addressof(attrs), 0x100
+        ui_name = c.create_unicode_buffer(desktop)
+        info.desktop = c.addressof(ui_name)
         info.stdin, info.stdout, info.stderr = handles[0], handles[1], handles[1]
         exe = str(folder / "python.exe")
         argv = c.create_unicode_buffer(subprocess.list2cmdline(
@@ -190,8 +254,9 @@ def start(stack, folder, job, sid, port, incoming, outgoing):
     return proc
 
 
-def one(folder, sid, port, data):
+def one(folder, sid, label, port, data):
     with ExitStack() as stack:
+        desktop = private_desktop(stack, label)
         job = job_object(stack)
         read, write = os.pipe()
         incoming = stack.enter_context(os.fdopen(read, "rb", buffering=0))
@@ -199,7 +264,7 @@ def one(folder, sid, port, data):
         read, write = os.pipe()
         receiver = stack.enter_context(os.fdopen(read, "rb", buffering=0))
         outgoing = stack.enter_context(os.fdopen(write, "wb", buffering=0))
-        proc = start(stack, folder, job, sid, port, incoming.fileno(), outgoing.fileno())
+        proc = start(stack, folder, job, sid, port, incoming.fileno(), outgoing.fileno(), desktop)
         incoming.close()
         outgoing.close()
         try:
@@ -248,7 +313,7 @@ def windows(data):
             # Prove an ordinary process can connect at this instant. No external traffic.
             with socket.create_connection(address, timeout=2), listener.accept()[0]:
                 pass
-            result = one(folder, sid, address[1], data)
+            result = one(folder, sid, label, address[1], data)
             listener.setblocking(False)
             try:
                 connection, _ = listener.accept()
