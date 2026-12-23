@@ -1,4 +1,4 @@
-"""One value-only Forge IntChain. No code, paths, flags or host permissions on the wire."""
+"""Value-only arithmetic. No code, paths, flags or host permissions on the wire."""
 import json
 
 
@@ -10,6 +10,9 @@ def decode(raw):
     if not isinstance(raw, bytes) or len(raw) > 1024:
         raise ValueError("size")
     data = json.loads(raw.decode("ascii"))
+    if type(data) is list and len(data) == 3 and data[0] == "CALC1":
+        validate_calculator(data[1], data[2])
+        return data
     if (type(data) is not list or len(data) != 3 or data[0] != "INT1"
             or not integer(data[1]) or type(data[2]) is not list or not 1 <= len(data[2]) <= 4):
         raise ValueError("order")
@@ -23,7 +26,56 @@ def decode(raw):
     return data
 
 
+def validate_calculator(formula, rows):
+    """Postfix tree from program_build.rules. Each variable occurs exactly once."""
+    if type(formula) is not str or len(formula) not in (5, 7):
+        raise ValueError("formula")
+    size = (len(formula) + 1) // 2
+    remaining = set("abcd"[:size])
+    depth = 0
+    for symbol in formula:
+        if symbol in remaining:
+            depth += 1
+            remaining.remove(symbol)
+        elif symbol in "+-*" and depth >= 2:
+            depth -= 1
+        else:
+            raise ValueError("symbol")
+    if depth != 1 or remaining:
+        raise ValueError("tree")
+    if type(rows) is not list or not 1 <= len(rows) <= 16:
+        raise ValueError("rows")
+    seen = set()
+    for row in rows:
+        if (type(row) is not list or len(row) != size
+                or not all(type(x) is int and -100 <= x <= 100 for x in row)
+                or tuple(row) in seen):
+            raise ValueError("row")
+        seen.add(tuple(row))
+
+
+def calculate(formula, row):
+    stack = []
+    for symbol in formula:
+        if symbol in "abcd":
+            stack.append(row[ord(symbol) - ord("a")])
+        else:
+            right, left = stack.pop(), stack.pop()
+            if symbol == "+":
+                result = left + right
+            elif symbol == "-":
+                result = left - right
+            elif symbol == "*":
+                result = left * right
+            else:
+                raise ValueError("operator")
+            stack.append(result)
+    return stack[0]
+
+
 def apply(order):
+    if order[0] == "CALC1":
+        return [calculate(order[1], row) for row in order[2]]
     _, x, steps = order
     for op, n, *high in steps:
         if op == "ADD":

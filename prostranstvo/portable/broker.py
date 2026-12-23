@@ -43,8 +43,14 @@ def execute(raw):
                              "socket", "child", "missing-canary", "write-probe", "platform",
                              "worker-init", "worker-io", "worker-format")):
         raise RuntimeError("probe-" + reply[1])
-    if (type(reply) is not list or len(reply) != 2 or code != 0
-            or reply[0] != "INT1" or not chain.integer(reply[1])):
+    if type(reply) is not list or len(reply) != 2 or code != 0 or reply[0] != order[0]:
+        raise RuntimeError("worker-blocked")
+    if order[0] == "CALC1":
+        values = reply[1]
+        if (type(values) is not list or len(values) != len(order[2])
+                or not all(chain.integer(x) and abs(x) <= 100 ** len(order[2][0]) for x in values)):
+            raise RuntimeError("worker-blocked")
+    elif not chain.integer(reply[1]):
         raise RuntimeError("worker-blocked")
     return reply[1]
 
@@ -58,7 +64,11 @@ def main(args):
                     raise RuntimeError("control")
             print("READY INT1", sys.platform, platform.release(), platform.version())
         elif args == ["--run"]:
-            print("INT1", execute(sys.stdin.buffer.read(1025)))
+            result = execute(sys.stdin.buffer.read(1025))
+            if type(result) is list:
+                print("CALC1", *result)
+            else:
+                print("INT1", result)
         else:
             raise ValueError("mode")
         return 0

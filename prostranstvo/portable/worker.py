@@ -69,7 +69,7 @@ def main():
         print(json.dumps(["BLOCK", reason]), flush=True)
         return 2
     order = chain.decode(sys.stdin.buffer.read(1025))
-    print(json.dumps(["INT1", chain.apply(order)]), flush=True)
+    print(json.dumps([order[0], chain.apply(order)]), flush=True)
     return 0
 
 
