@@ -57,6 +57,9 @@ def execute(raw):
 
 def main(args):
     try:
+        if args == ["--falcon"] and sys.platform == "win32":
+            from portable import falcon
+            return falcon.main()
         if args == ["--check"]:
             for raw, expected in ((b'["INT1",7,[["MULTIPLY",3],["ADD",5]]]', 26),
                                   (b'["INT1",2147483647,[["ADD",1],["CLAMP",-9,9]]]', -9)):

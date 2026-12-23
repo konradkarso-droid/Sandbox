@@ -187,7 +187,7 @@ def private_desktop(stack, label):
     return ("WinSta0" if visible else name) + "\\" + name
 
 
-def job_object(stack):
+def job_object(stack, trial=None):
     job = make_job(None, None)
     require(job)
     stack.callback(close, job)
@@ -195,14 +195,17 @@ def job_object(stack):
     # PROCESS_TIME | ACTIVE_PROCESS | JOB_MEMORY | KILL_ON_JOB_CLOSE. No breakaway.
     limits.flags = 0x2 | 0x8 | 0x200 | 0x2000
     limits.active = 1
-    limits.process_time = 5 * 10_000_000
-    limits.job_memory = 256 << 20
+    limits.process_time = (120 if trial else 5) * 10_000_000
+    limits.job_memory = (6144 if trial else 256) << 20
     require(set_job(job, 9, c.byref(limits), c.sizeof(limits)))
     return job
 
 
-def start(stack, folder, job, sid, port, incoming, outgoing, errors, desktop):
-    handles = (HANDLE * 3)(*(msvcrt.get_osfhandle(fd) for fd in (incoming, outgoing, errors)))
+def start(stack, folder, job, sid, port, incoming, outgoing, errors, desktop, trial=None):
+    inherited = [msvcrt.get_osfhandle(fd) for fd in (incoming, outgoing, errors)]
+    if trial:
+        inherited.append(trial.handle)
+    handles = (HANDLE * len(inherited))(*inherited)
     attributes = (
         (0x20002, handles),                      # HANDLE_LIST
         (0x20009, Caps(sid, None, 0, 0)),        # SECURITY_CAPABILITIES
@@ -224,7 +227,8 @@ def start(stack, folder, job, sid, port, incoming, outgoing, errors, desktop):
         info.stdin, info.stdout, info.stderr = handles[0], handles[1], handles[2]
         exe = str(folder / "python.exe")
         argv = c.create_unicode_buffer(subprocess.list2cmdline(
-            [exe, "-I", "-S", "-B", str(folder / "worker.py"), str(port)]))
+            [exe, "-I", "-S", "-B", str(folder / "worker.py"), str(port)] +
+            ([str(trial.handle)] if trial else [])))
         system = Path(os.environ["SystemRoot"])
         # Windows derives the disposable profile from LOCALAPPDATA at CreateProcessW.
         # Supply this one path explicitly. Never inherit the broker's full environment.
@@ -234,7 +238,9 @@ def start(stack, folder, job, sid, port, incoming, outgoing, errors, desktop):
         settings = {"LOCALAPPDATA": local, "PATH": system / "System32",
                     "SystemDrive": system.drive, "SystemRoot": system,
                     "TEMP": folder, "TMP": folder, "windir": system}
-        env = c.create_unicode_buffer("".join(f"{name}={value}\0" for name, value in settings.items()) + "\0")
+        if trial:
+            settings.update(CUDA_VISIBLE_DEVICES=trial.uuid, CUDA_CACHE_DISABLE="1", OMP_NUM_THREADS="1")
+        env = c.create_unicode_buffer("".join(f"{name}={value}\0" for name, value in sorted(settings.items())) + "\0")
         # SUSPENDED | UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS
         flags = 0x4 | 0x400 | 0x80000 | 0x8
         for handle in handles:
@@ -254,10 +260,10 @@ def start(stack, folder, job, sid, port, incoming, outgoing, errors, desktop):
     return proc
 
 
-def one(folder, sid, label, port, data):
+def one(folder, sid, label, port, data, trial=None):
     with ExitStack() as stack:
         desktop = private_desktop(stack, label)
-        job = job_object(stack)
+        job = job_object(stack, trial)
         read, write = os.pipe()
         incoming = stack.enter_context(os.fdopen(read, "rb", buffering=0))
         sender = stack.enter_context(os.fdopen(write, "wb", buffering=0))
@@ -268,16 +274,26 @@ def one(folder, sid, label, port, data):
         # (which can include OS paths) back to the caller or parse them as answers.
         errors = stack.enter_context(open(os.devnull, "wb", buffering=0))
         proc = start(stack, folder, job, sid, port, incoming.fileno(), outgoing.fileno(),
-                     errors.fileno(), desktop)
+                     errors.fileno(), desktop, trial)
         incoming.close()
         outgoing.close()
         try:
             if len(data) > 1024 or sender.write(data) != len(data):
                 raise RuntimeError("delivery")
             sender.close()
+            if trial:
+                trial.check()
             if resume(proc.thread) != 1:
                 raise RuntimeError("resume")
-            if wait(proc.process, 15000) != 0:
+            if trial:
+                while True:
+                    trial.check()
+                    result = wait(proc.process, 200)
+                    if result == 0:
+                        break
+                    if result != 258:  # WAIT_TIMEOUT
+                        raise RuntimeError("wait")
+            elif wait(proc.process, 15000) != 0:
                 raise RuntimeError("deadline")
             code = DWORD()
             require(exit_code(proc.process, c.byref(code)))
@@ -288,7 +304,7 @@ def one(folder, sid, label, port, data):
                 wait(proc.process, 2000)
 
 
-def windows(data):
+def windows(data, trial=None):
     if c.sizeof(PTR) != 8 or c.sizeof(JobLimits) != 144 or c.sizeof(Startup) != 112:
         raise RuntimeError("windows-layout")
     here = Path(__file__).resolve().parent
@@ -309,6 +325,8 @@ def windows(data):
             shutil.copyfile(runtime / name, folder / name)
         for name in ("chain.py", "worker.py", "isolated_win.py"):
             shutil.copyfile(here / name, folder / name)
+        if trial:
+            trial.stage(folder)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(2)
@@ -317,7 +335,7 @@ def windows(data):
             # Prove an ordinary process can connect at this instant. No external traffic.
             with socket.create_connection(address, timeout=2), listener.accept()[0]:
                 pass
-            result = one(folder, sid, label, address[1], data)
+            result = one(folder, sid, label, address[1], data, trial)
             listener.setblocking(False)
             try:
                 connection, _ = listener.accept()
