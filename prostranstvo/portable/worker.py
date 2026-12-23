@@ -63,12 +63,31 @@ def probes():
     return None
 
 
+def model(handle):
+    import ctypes as c
+    try:
+        dll = c.CDLL(str(Path(__file__).parent / "probe.dll"))
+        dll.probe.argtypes = [c.c_ssize_t]
+        dll.probe.restype = c.c_int
+        count = dll.probe(handle)
+    except (OSError, AttributeError):
+        count = -1
+    if 1 <= count <= 8:
+        print("FALCON1 RTX3060", count, flush=True)
+        return 0
+    print({-2: "GPU", -3: "LOAD", -4: "DECODE", -5: "PLACEMENT"}.get(count, "ENGINE"), flush=True)
+    return 2
+
+
 def main():
     reason = probes()
     if reason:
         print(json.dumps(["BLOCK", reason]), flush=True)
         return 2
-    order = chain.decode(sys.stdin.buffer.read(1025))
+    raw = sys.stdin.buffer.read(1025)
+    if sys.platform == "win32" and len(sys.argv) == 3 and raw == b"FALCON1":
+        return model(int(sys.argv[2]))
+    order = chain.decode(raw)
     print(json.dumps([order[0], chain.apply(order)]), flush=True)
     return 0
 

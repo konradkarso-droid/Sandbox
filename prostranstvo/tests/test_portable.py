@@ -94,5 +94,89 @@ class PortableTest(unittest.TestCase):
             self.assertFalse(target.exists())
 
 
+class ProbeTest(unittest.TestCase):
+    def test_select_by_unique_uuid_both_orders(self):
+        from portable.accelerator import select, RTX
+        a = ("Quadro P2000", "GPU-12345678-abcd-1234-abcd-012345678901", 1)
+        b = (RTX, "GPU-23456789-abcd-1234-abcd-012345678901", 2)
+        for cards in ([a, b], [b, a], [b]):
+            self.assertEqual(select(cards), b[1:])
+        for cards in ([], [a], [b, b], [(RTX, "0", 2)], [(RTX+" Ti", b[1], 3)]):
+            with self.assertRaises(RuntimeError):
+                select(cards)
+
+    def test_missing_sensor_and_emergency(self):
+        from portable.accelerator import thermal
+        thermal(0, None, None)
+        thermal(0, 40, 82)
+        for status in [(0x20, None, None), (0x40, 52, None), (0, 83, 83)]:
+            with self.assertRaisesRegex(RuntimeError, "HEAT"):
+                thermal(*status)
+
+    def test_weights_are_local_only_and_cannot_supply_a_prompt(self):
+        import json
+        from portable.falcon import parse
+        path = r"C:\Моя папка\модель.gguf"
+        args = ["FALCON1", path, 1048576, "1"*64]
+        encode = lambda x: json.dumps(x, ensure_ascii=False).encode()
+        self.assertEqual(parse(encode(args)), tuple(args[1:]))
+        for name in [r"\\server\share\m.gguf", r"C:\x\..\m.gguf", "C:m.gguf",
+                     r"C:\x:stream.gguf", "a.txt", "a\0.gguf"]:
+            with self.assertRaises(ValueError):
+                parse(encode([args[0], name, *args[2:]]))
+        for bad in [args+["prompt"], args[:2]+[True, args[3]], args[:3]+["bad"], [*args[:2], 11<<30, args[3]]]:
+            with self.assertRaises(ValueError):
+                parse(encode(bad))
+        with self.assertRaises(ValueError):
+            chain.decode(encode(args))
+
+    def test_changed_image_and_stop(self):
+        from portable.falcon import transfer
+        with self.assertRaisesRegex(RuntimeError, "FILE"):
+            transfer(io.BytesIO(b"changed"), "1"*64, lambda: None)
+        def stop():
+            raise RuntimeError("TIME")
+        with self.assertRaisesRegex(RuntimeError, "TIME"):
+            transfer(io.BytesIO(b"data"), "1"*64, stop)
+
+    def test_generation_is_bounded_and_device_specific(self):
+        from portable.falcon import response
+        self.assertEqual(response(0, b"FALCON1 RTX3060 8\r\n"), "FALCON1 RTX3060 8")
+        for reply in [b"FALCON1 CPU 1\n", b"FALCON1 P2000 6\n", b"FALCON1 RTX3060 0\n",
+                      b"FALCON1 RTX3060 9\n", b"FALCON1 RTX3060 1\nextra", b"", b"x"*257]:
+            with self.assertRaises(RuntimeError):
+                response(0, reply)
+        with self.assertRaises(RuntimeError):
+            response(2, b"FALCON1 RTX3060 8\n")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows AppContainer")
+    def test_tiny_real_generation_in_disposable_build(self):
+        import subprocess
+        from portable import build_probe
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            image = work / "image"
+            package.assemble(image, engine=lambda d, t: build_probe.build(d, t, stories=True))
+            self.assertFalse((image / "engine/ggml-cuda.dll").exists())
+            sample = build_probe.fetch(work, build_probe.TEST_GGUF).rename(work / "малый пример.gguf")
+            # No production GPU success marker in this temporary CPU test image.
+            worker_path = image / "portable/worker.py"
+            worker_path.write_text(worker_path.read_text(encoding="utf-8").replace(
+                "FALCON1 RTX3060", "STORIES1 CPU"), encoding="utf-8")
+            code = """
+import os, sys
+sys.path.insert(0, os.getcwd())
+from portable.falcon import Trial, locked
+from portable.isolated_win import windows
+with locked(sys.argv[1], 1185376, sys.argv[2], lambda: None) as handle:
+    trial = Trial(handle, "", lambda: None)
+    status, out = windows(b'FALCON1', trial)
+    print(status, out)
+    assert status == 0 and out.strip() in [b'STORIES1 CPU %d' % i for i in range(1,9)]
+"""
+            subprocess.run([image / "runtime/python.exe", "-I", "-B", "-S", "-c", code,
+                            sample, build_probe.TEST_GGUF[1]], cwd=image, check=True, timeout=90)
+
+
 if __name__ == "__main__":
     unittest.main()

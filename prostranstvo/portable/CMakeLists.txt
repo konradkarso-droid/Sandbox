@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20)
+project(falcon_probe LANGUAGES CXX)
+add_library(probe SHARED probe.cpp)
+target_compile_features(probe PRIVATE cxx_std_17)
+target_include_directories(probe PRIVATE "${LLAMA}/include" "${LLAMA}/ggml/include")
+target_compile_definitions(probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+# A separate CI-only binary, never a runtime switch or a fallback.
+if(STORIES_TEST)
+    target_compile_definitions(probe PRIVATE STORIES_TEST)
+endif()
