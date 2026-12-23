@@ -1,0 +1,69 @@
+name: Portable INT1
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: prostranstvo
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -B -m unittest discover -s tests -p test_portable.py -v
+      - name: Windows native worker, isolation probes and negative control
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -B portable/package.py image
+          if ($LASTEXITCODE) { throw "packaging failed" }
+          $exe = ".\image\runtime\python.exe"
+          $entry = ".\image\portable\broker.py"
+          & $exe -I -S -B $entry --check
+          if ($LASTEXITCODE) { throw "isolation check failed" }
+          $result = '["INT1",7,[["MULTIPLY",3],["ADD",5]]]' | & $exe -I -S -B $entry --run
+          if ($LASTEXITCODE -or $result -ne 'INT1 26') { throw "wrong result" }
+          Rename-Item .\image\portable\worker.py missing.py
+          & $exe -I -S -B $entry --check
+          if ($LASTEXITCODE -ne 2) { throw "unsafe fallback" }
+          exit 0
+      - name: Linux Bubblewrap
+        if: runner.os == 'Linux'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          sudo timeout 180 apt-get update -qq
+          sudo timeout 120 apt-get install -y --no-install-recommends libcap-dev meson ninja-build
+          curl -fsSL --retry 2 --max-time 60 --proto '=https' -o bwrap.tar.xz https://github.com/containers/bubblewrap/releases/download/v0.13.1/bubblewrap-0.13.1.tar.xz
+          echo "0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d  bwrap.tar.xz" | sha256sum -c -
+          tar -xf bwrap.tar.xz
+          meson setup bb-build bubblewrap-0.13.1 -Dtests=false -Dman=disabled -Dbash_completion=disabled -Dzsh_completion=disabled
+          ninja -C bb-build bwrap
+          echo "$RUNNER_TEMP/bb-build" >> "$GITHUB_PATH"
+      - name: Linux isolated worker and negative control
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          python -I -S -B portable/broker.py --check
+          test "$(echo '["INT1",7,[["MULTIPLY",3],["ADD",5]]]' | python -I -S -B portable/broker.py --run)" = "INT1 26"
+          exe=$(command -v python)
+          result=0
+          PATH=/nonexistent "$exe" -I -S -B portable/broker.py --check || result=$?
+          test "$result" = 2
