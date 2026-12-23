@@ -201,8 +201,8 @@ def job_object(stack):
     return job
 
 
-def start(stack, folder, job, sid, port, incoming, outgoing, desktop):
-    handles = (HANDLE * 2)(msvcrt.get_osfhandle(incoming), msvcrt.get_osfhandle(outgoing))
+def start(stack, folder, job, sid, port, incoming, outgoing, errors, desktop):
+    handles = (HANDLE * 3)(*(msvcrt.get_osfhandle(fd) for fd in (incoming, outgoing, errors)))
     attributes = (
         (0x20002, handles),                      # HANDLE_LIST
         (0x20009, Caps(sid, None, 0, 0)),        # SECURITY_CAPABILITIES
@@ -221,7 +221,7 @@ def start(stack, folder, job, sid, port, incoming, outgoing, desktop):
         info.cb, info.attrs, info.flags = c.sizeof(info), c.addressof(attrs), 0x100
         ui_name = c.create_unicode_buffer(desktop)
         info.desktop = c.addressof(ui_name)
-        info.stdin, info.stdout, info.stderr = handles[0], handles[1], handles[1]
+        info.stdin, info.stdout, info.stderr = handles[0], handles[1], handles[2]
         exe = str(folder / "python.exe")
         argv = c.create_unicode_buffer(subprocess.list2cmdline(
             [exe, "-I", "-S", "-B", str(folder / "worker.py"), str(port)]))
@@ -264,7 +264,11 @@ def one(folder, sid, label, port, data):
         read, write = os.pipe()
         receiver = stack.enter_context(os.fdopen(read, "rb", buffering=0))
         outgoing = stack.enter_context(os.fdopen(write, "wb", buffering=0))
-        proc = start(stack, folder, job, sid, port, incoming.fileno(), outgoing.fileno(), desktop)
+        # As on Linux, only stdout carries the protocol. Never send diagnostics
+        # (which can include OS paths) back to the caller or parse them as answers.
+        errors = stack.enter_context(open(os.devnull, "wb", buffering=0))
+        proc = start(stack, folder, job, sid, port, incoming.fileno(), outgoing.fileno(),
+                     errors.fileno(), desktop)
         incoming.close()
         outgoing.close()
         try:
@@ -277,16 +281,7 @@ def one(folder, sid, label, port, data):
                 raise RuntimeError("deadline")
             code = DWORD()
             require(exit_code(proc.process, c.byref(code)))
-            out = receiver.read(257)
-            # Output shares the pipe with startup diagnostics. Never forward raw
-            # messages, environment paths or task data to the caller.
-            if not out.lstrip().startswith(b"[") or len(out) > 256:
-                indicators = (b"Warning", b"warning", b"Could not find", b"Fatal Python",
-                              b"Permission", b"denied", b"can't open", b"No module", b"Traceback",
-                              b"Error", b"failed", b"access", b"worker.py", b"INT1", b"BLOCK")
-                tags = "-".join(str(i) for i, t in enumerate(indicators) if t in out)
-                raise RuntimeError(f"startup-{code.value}-bytes-{len(out)}-tags-{tags}")
-            return code.value, out
+            return code.value, receiver.read(257)
         finally:
             if wait(proc.process, 0) != 0:
                 terminate(job, 2)
