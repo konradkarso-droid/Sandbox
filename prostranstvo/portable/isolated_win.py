@@ -177,7 +177,7 @@ def private_desktop(stack, label):
         stack.callback(release_station, fresh)
         require(set_station(fresh))
     try:
-        attributes = security("0x201c7")
+        attributes = security("0x200c7")  # no desktop switch, journal or hooks
         desktop = make_desktop(name, None, None, 0, 0xF01FF, c.byref(attributes))
         require(desktop)
         stack.callback(release_desktop, desktop)
@@ -277,7 +277,16 @@ def one(folder, sid, label, port, data):
                 raise RuntimeError("deadline")
             code = DWORD()
             require(exit_code(proc.process, c.byref(code)))
-            return code.value, receiver.read(257)
+            out = receiver.read(257)
+            # Output shares the pipe with startup diagnostics. Never forward raw
+            # messages, environment paths or task data to the caller.
+            if not out.lstrip().startswith(b"[") or len(out) > 256:
+                indicators = (b"Warning", b"warning", b"Could not find", b"Fatal Python",
+                              b"Permission", b"denied", b"can't open", b"No module", b"Traceback",
+                              b"Error", b"failed", b"access", b"worker.py", b"INT1", b"BLOCK")
+                tags = "-".join(str(i) for i, t in enumerate(indicators) if t in out)
+                raise RuntimeError(f"startup-{code.value}-bytes-{len(out)}-tags-{tags}")
+            return code.value, out
         finally:
             if wait(proc.process, 0) != 0:
                 terminate(job, 2)
