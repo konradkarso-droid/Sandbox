@@ -162,7 +162,13 @@ def start(stack, folder, job, sid, port, incoming, outgoing):
         argv = c.create_unicode_buffer(subprocess.list2cmdline(
             [exe, "-I", "-S", "-B", str(folder / "worker.py"), str(port)]))
         system = Path(os.environ["SystemRoot"])
-        settings = {"PATH": system / "System32", "SystemDrive": system.drive, "SystemRoot": system,
+        # Windows derives the disposable profile from LOCALAPPDATA at CreateProcessW.
+        # Supply this one path explicitly. Never inherit the broker's full environment.
+        local = os.environ.get("LOCALAPPDATA", "")
+        if not Path(local).is_absolute():
+            raise RuntimeError("no-localappdata")
+        settings = {"LOCALAPPDATA": local, "PATH": system / "System32",
+                    "SystemDrive": system.drive, "SystemRoot": system,
                     "TEMP": folder, "TMP": folder, "windir": system}
         env = c.create_unicode_buffer("".join(f"{name}={value}\0" for name, value in settings.items()) + "\0")
         # SUSPENDED | UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | NO_WINDOW
