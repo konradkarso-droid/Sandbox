@@ -1,3 +1,4 @@
+# Изменено для теневого наблюдения Кузницы при файловом обмене.
 """Экран песочницы: местный HTTP-сервер и одна страница (app/ui/index.html).
 
 Устройство — docs/pesochnitsa_specifikatsiya.md, §6. Сервер — недоверенный
@@ -43,7 +44,8 @@ from app import model_sandbox, texts, weights, worker
 from app.exchange import ExchangeJob
 from app.gateway import PROVIDERS, select_files
 from app.http_body import open_response, reader
-from env.exchange import MAX_FILE_BYTES, snapshot_inbox
+from app import forge_watch
+from env.exchange import MAX_FILE_BYTES, digest, input_manifest, pack_json, snapshot_inbox
 from app.runner import (AGENTS, ANSWER_MAX, EXCHANGES, MODELS, OWN_MAX, RUNS, WORDS_AGENT_READS, Refusal, Run, agent_module,
                         own_agent_check, own_agent_source, settings_from, zip_run)
 
@@ -71,6 +73,7 @@ class App:
             if not catalog or not catalog_key:
                 raise ValueError("configure both PROSTRANSTVO_GGUF_CATALOG and PROSTRANSTVO_GGUF_CATALOG_KEY")
             self.catalog = weights.load_catalog(Path(catalog), Path(catalog_key))
+        self.watch = forge_watch.Watch()
         self.run: Run | None = None
         self.agent: tuple[bytes, str] | None = None     # встроенный агент, правила по-русски
         self.agent_en: bytes | None = None             # он же, правила по-английски
@@ -171,6 +174,17 @@ class App:
         except (ValueError, TypeError) as e:
             raise Refusal(str(e.args[0]), str(e.args[-1])) from e
 
+    def exchange_info(self, job: ExchangeJob) -> dict:
+        with self.lock:
+            info = job.info()
+            if "inputs" in info:
+                try:
+                    info["preview"] = self.watch.preview(job.id, forge_watch.versions(info["inputs"]))
+                except Exception:
+                    # Нет точки сравнения. Обмен не зависит от работы часового.
+                    pass
+            return info
+
     # ---- прогон
     def start(self, body: dict) -> dict:
         with self.lock:
@@ -216,6 +230,15 @@ class App:
             else:
                 module = self.agent_en if s.agent_lang == "en" else self.agent[0]
             self.run = Run(s, module, files=files, consent=consent)
+            if files is not None:
+                # После штатной проверки согласия и до передачи копий исполнителю.
+                try:
+                    manifest = input_manifest(files)
+                    self.run.watch = self.watch.begin(
+                        s.exchange, body.get("preview"), forge_watch.versions(manifest), digest(pack_json(manifest)),
+                        cloud=consent is not None, custom=s.agent != "встроенный")
+                except Exception:
+                    self.run.watch = None
             self.run.start()
             return {"id": self.run.stamp}
 
@@ -337,14 +360,14 @@ def make_handler(app: App):
                 self._json(app.info())
             elif u.path == "/api/run":
                 since = int((q.get("since") or ["0"])[0] or 0)
-                self._json(app.run.snapshot(since) if app.run else {"state": "нет"})
+                self._json(app.run.progress(since) if app.run else {"state": "нет"})
             elif u.path == "/api/downloads":
                 self._json(app.downloads)
             elif u.path in ("/api/exchange", "/api/exchange/file"):
                 try:
                     job = ExchangeJob(EXCHANGES, RUNS, (q.get("id") or [""])[0])
                     if u.path == "/api/exchange":
-                        self._json(job.info())
+                        self._json(app.exchange_info(job))
                     else:
                         name, data = job.download(int((q.get("request") or [""])[0]))
                         filename = urllib.parse.quote(name, safe="")
@@ -378,7 +401,7 @@ def make_handler(app: App):
                 if u.path == "/api/start":
                     self._json(app.start(body))
                 elif u.path == "/api/exchange/new":
-                    self._json(ExchangeJob.create(EXCHANGES, RUNS).info())
+                    self._json(app.exchange_info(ExchangeJob.create(EXCHANGES, RUNS)))
                 elif u.path in ("/api/exchange/upload", "/api/exchange/approve"):
                     with app.lock:
                         job = ExchangeJob(EXCHANGES, RUNS, body.get("id"))

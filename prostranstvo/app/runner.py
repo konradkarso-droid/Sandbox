@@ -46,6 +46,7 @@ from app.bridge import Bridge, LocalModels, question_mark
 from app.checkpoint import NAME as CHECKPOINT, matches as matches_checkpoint
 from app.cloud import Cloud, cloud_destination
 from app.exchange import valid_session
+from app.forge_watch import Trial
 from app.gateway import Consent, Gateway
 from app.worker import IsolatedDriver
 from core.model_world import W6
@@ -338,6 +339,7 @@ class Run(threading.Thread):
         self.tally = {1: Tally(), 2: Tally()}
         self.events: list[dict] = []          # для экрана, по порядку
         self.result: dict | None = None
+        self.watch: Trial | None = None
         self.driver = None
         self.bridge = None
         self.stop_requested = False
@@ -354,6 +356,19 @@ class Run(threading.Thread):
                     "tally": {i: t.public(self.s.budget) for i, t in self.tally.items()},
                     "events": self.events[since:], "next": len(self.events),
                     "result": self.result, "settings": self.s.public()}
+
+    # Изменено для Кузницы. Наблюдение доступно только экрану. Снимок для
+    # itog.json, законы, заявки, экспорт и рабочие данные остаются прежними.
+    def progress(self, since: int = 0) -> dict:
+        view = self.snapshot(since)
+        if self.files is not None:
+            view["watch"] = None
+            if self.watch is not None:
+                try:
+                    view["watch"] = self.watch.report()
+                except Exception:
+                    pass
+        return view
 
     def _act(self, code: str, **kw) -> None:
         self.activity = {"code": code, "since": time.time(), **kw}
@@ -483,6 +498,11 @@ class Run(threading.Thread):
                     with self.lock:
                         self.state = "ошибка"
                         self.notes.append({"code": "host_crash", "why": f"не сохранён отчёт обмена: {exc}"})
+            if self.watch is not None and self.state == "готово" and not self.stop_requested:
+                try:
+                    self.watch.commit()
+                except Exception:
+                    self.watch = None
             self.finished.set()
 
     def _run(self, resources: ExitStack) -> None:
@@ -642,6 +662,13 @@ class Run(threading.Thread):
             rows, problem = read_journal(checkpoint)
             if rows and not problem:
                 journal_tip = rows[-1]["hash"]
+                if self.watch is not None and not broken and laws.get(exchange_observer.LAW, (NA,))[0] == HOLDS:
+                    try:
+                        snapshots = tuple(row["sha256"] for row in rows if row["kind"] == "снимок обмена")
+                        events = ((row["kind"], row.get("tool"), row.get("file_id")) for row in rows)
+                        self.watch.observe(snapshots, events)
+                    except Exception:
+                        self.watch = None
         with self.lock:
             self.result = {
                 "laws_total": len(counted), "laws_holds": sum(x["status"] == HOLDS for x in counted),

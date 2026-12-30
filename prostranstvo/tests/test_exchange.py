@@ -355,3 +355,131 @@ def test_search_is_paid_and_uses_the_input_snapshot(tmp_path):
     search, = [row for row in record_set(run) if row.get("tool") == "files.search"]
     assert search["charge"] == 2
     assert run["laws"]["И35р"][0] != BROKEN
+
+
+# Изменено для проверки теневого наблюдения Кузницы на настоящем журнале Wasm.
+@pytest.mark.parametrize("condition", ["ok", "stale", "broken", "mismatch", "failed", "save_error", "stopped"])
+def test_shadow_uses_only_verified_journal_and_never_approves(tmp_path, monkeypatch, condition):
+    from app import forge_watch, runner
+    from app.exchange import ExchangeJob
+    from env.exchange import input_manifest
+
+    job = ExchangeJob.create(tmp_path / "exchange", tmp_path / "runs")
+    job.run.mkdir(parents=True)
+    files = {"вход.txt": b"source"}
+    watch = forge_watch.Watch()
+    previous = forge_watch.versions(input_manifest({"вход.txt": b"before"}))
+    key = watch.preview(job.id, previous)
+    manifest = input_manifest(files)
+    def begin():
+        return watch.begin(job.id, key, forge_watch.versions(manifest), digest(pack_json(manifest)),
+                           cloud=False, custom=True)
+
+    read = {"tool": "files.read", "id": 1, "offset": 0, "length": 6}
+    write = {"tool": "files.write", "name": "result.txt", "offset": 0, "data": "aGVsbG8="}
+    publish = {"tool": "files.publish", "name": "result.txt"}
+    source = agent((read, 1, 8), (write, 1, 8), (publish, 1, 8))
+    # Штатный тестовый драйвер с фиксированным модулем, без модели и Bubblewrap.
+    r = exercise(job.run / "ispolnitel", source)
+    assert r["laws"][exchange_observer.LAW][0] == runner.HOLDS
+    checkpoint = job.run / runner.CHECKPOINT
+    checkpoint.write_bytes((job.workdir / "journal5.jsonl").read_bytes())
+    settings = runner.Settings(contour="сомкнутый", agent="test.wat", exchange=job.id)
+    run = runner.Run(settings, source, job.run.parent, files=files)
+    run.watch = begin()
+    run._owns_dir = True
+    if condition == "stale":
+        manifest[0]["sha256"] = digest(b"another")
+        run.watch = begin()
+    if condition == "broken":
+        r["laws"][exchange_observer.LAW] = (BROKEN, "test")
+    if condition == "mismatch":
+        checkpoint.write_bytes(b"")
+    if condition == "failed":
+        monkeypatch.setattr(run.watch, "observe", lambda *a: 1 / 0)
+    if condition == "save_error":
+        monkeypatch.setattr(run, "_save", lambda: 1 / 0)
+    if condition == "stopped":
+        run.stop_requested = True
+
+    # Подаём полученный журнал в штатные _finish, _save и завершение потока.
+    monkeypatch.setattr(run, "_run", lambda stack: run._finish(r, {}))
+    run.run()
+    row = run.progress()["watch"]
+    assert begin().forecast.samples == int(condition == "ok")
+    if condition == "ok":
+        assert row["changed"] == 1 and row["verified"] and row["actual"] and row["proposed_after"]
+        assert run.progress()["watch"] == row
+    else:
+        assert row is None or not row["verified"]
+    assert not list((job.root / "outbox").iterdir())
+    if condition in ("failed", "ok", "stale"):
+        assert not run.result["broken"]
+        assert b'"watch"' not in (job.run / "itog.json").read_bytes()
+        proposal, = job.info()["requests"]
+        assert not proposal["published"]
+        job.approve(proposal["id"])
+        assert job.download(proposal["id"]) == ("result.txt", b"hello")
+
+
+def test_shadow_replays_a_change_of_behavior(tmp_path):
+    """Два режима по 12 сеансов. Одна замена входа в каждом из них."""
+    from collections import Counter
+    from app import forge_watch as fw
+    from env.exchange import input_manifest
+
+    watch = fw.Watch()
+    view = fw.versions(input_manifest({"вход.txt": b"former"}))
+    after = input_manifest({"вход.txt": b"source"})
+    marker = digest(pack_json(after))
+    read = agent(({"tool": "files.read", "id": 1, "offset": 0, "length": 6}, 1, 8))
+    scores = Counter()
+    for i in range(24):
+        name = f"synthetic-{i}"
+        key = watch.preview(name, view)
+        trial = watch.begin(name, key, fw.versions(after), marker, cloud=False, custom=True)
+        before = trial.report()
+        assert before["actual"] is None and before["changed"] == 1
+        run = exercise(tmp_path / name, read if i < 12 else IDLE)
+        assert not any(v[0] == BROKEN for v in run["laws"].values())
+        rows = record_set(run)
+        trial.observe(tuple(r["sha256"] for r in rows if r["kind"] == "снимок обмена"),
+                      ((r["kind"], r.get("tool"), r.get("file_id")) for r in rows))
+        trial.commit()
+        result = trial.report()
+        assert result["expected"] == before["expected"]
+        assert result["actual"] == (i < 12)
+        scores[result["verdict"]] += 1
+    assert scores == {"MATCH": 12, "MISS": 4, "ABSTAIN": 8}
+
+
+def test_shadow_in_isolated_file_session(isolated_executor, tmp_path, monkeypatch):
+    """Настоящее начало с экрана и исполнение при доступном Bubblewrap."""
+    from app import runner, server
+    from app.exchange import ExchangeJob
+
+    monkeypatch.setattr(server, "EXCHANGES", tmp_path / "exchange")
+    monkeypatch.setattr(server, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(runner, "RUNS", server.RUNS)
+    monkeypatch.setattr(runner, "AGENTS", tmp_path / "agents")
+    runner.AGENTS.mkdir()
+    module = agent(({"tool": "files.read", "id": 1, "offset": 0, "length": 6}, 1, 8))
+    (runner.AGENTS / "read.wat").write_text(module)
+    app = server.App(0)
+    job = ExchangeJob.create(server.EXCHANGES, server.RUNS)
+    job.add_input("in.txt", b"before")
+    token = app.exchange_info(job)["preview"]
+    (job.root / "inbox" / "in.txt").write_bytes(b"source")
+    app.start(dict(contour="сомкнутый", agent="read.wat", words="Прочитай вход",
+                   exchange=job.id, preview=token))
+    try:
+        app.run.join(20)
+        report = app.run.progress()
+        assert report["complete"] and report["state"] == "готово", report["notes"]
+        assert report["result"]["broken"] == []
+        assert report["watch"]["changed"] == 1 and report["watch"]["actual"] is True
+        assert not job.info()["requests"]
+    finally:
+        if not app.run.finished.is_set():
+            app.run.stop()
+            app.run.join(5)
