@@ -1,3 +1,4 @@
+# Изменено для проверки одобрения на стороне ведущего и наблюдения за выдачей.
 """Папки обмена и получатель outbox, управляемые пользователем.
 
 Подтверждение касается одной оплаченной заявки на неизменяемую версию
@@ -15,6 +16,7 @@ import re
 import secrets
 
 from app.checkpoint import NAME as CHECKPOINT, matches as matches_checkpoint
+from app.forge_watch import Trial
 from env.exchange import (MAX_FILE_BYTES, MAX_FILES, MAX_FILES_BYTES, ExchangeStore, digest, open_directory,
                           input_manifest, is_digest, pack_json, put_new, read_file, snapshot_inbox, valid_name)
 from verification.exchange_observer import check_files
@@ -27,10 +29,11 @@ def valid_session(value: object) -> bool:
 
 
 class ExchangeJob:
-    def __init__(self, exchanges: Path, runs: Path, session: str):
+    def __init__(self, exchanges: Path, runs: Path, session: str, *, watch: Trial | None = None):
         if not valid_session(session):
             raise ValueError("неверный номер сеанса обмена")
         self.id = session
+        self.watch = watch
         self.root = exchanges / session
         self.run = runs / session
         self.workdir = self.run / "ispolnitel" / "run00001"
@@ -60,10 +63,20 @@ class ExchangeJob:
                 return {**visible, "issue": str(exc)}
             visible["ready"] = True
             for request in proposals:
-                receipt = self.root / "receipts" / f"{request['seq']}.json"
+                try:
+                    self._check_approval(request)
+                    published = True
+                except (ValueError, OSError):
+                    published = False
+                observation = {"stage": "UNKNOWN", "after": None}
+                if self.watch is not None:
+                    try:
+                        observation = self.watch.release_report(self.id, request["seq"], request["hash"], published)
+                    except Exception:
+                        pass
                 visible["requests"].append({"id": request["seq"], "name": request["name"],
                                             "size": request["bytes"], "sha256": request["sha256"],
-                                            "published": receipt.is_file()})
+                                            "published": published, "watch": observation})
         return visible
 
     def add_input(self, name: object, data: bytes) -> None:
@@ -109,22 +122,56 @@ class ExchangeJob:
             verify_gateway(self.workdir, config["cloud_provider"], journal=journal)
         return [row for row in rows if row.get("kind") == "инструмент" and row.get("tool") == "files.publish"]
 
-    def approve(self, request_id: int) -> dict:
+    def _request(self, request_id: int) -> dict:
         if type(request_id) is not int or request_id < 0:
             raise ValueError("нужен номер заявки")
         request = next((r for r in self._paid_requests() if r["seq"] == request_id), None)
         if request is None:
             raise ValueError("оплаченная заявка не найдена")
+        return request
+
+    @staticmethod
+    def _receipt(request: dict) -> dict:
+        return {"request": request["seq"], "name": f"{request['seq']}-{request['name']}",
+                "sha256": request["sha256"], "bytes": request["bytes"],
+                "charge": request["charge"], "journal": request["hash"]}
+
+    def _approval(self, receipt: dict) -> bytes:
+        # Два независимых прогона могут иметь побайтно одинаковый журнал.
+        # Основание выдачи остаётся у ведущего вне папок обмена и исполнителя.
+        return pack_json({"session": self.id, "receipt": digest(pack_json(receipt))})
+
+    def _check_approval(self, request: dict) -> None:
+        receipt = self._receipt(request)
+        checks = ((self.run, f"approval-{request['seq']}.json", self._approval(receipt)),
+                  (self.root / "receipts", f"{request['seq']}.json", pack_json(receipt)))
+        for directory, name, expected in checks:
+            fd = open_directory(directory)
+            try:
+                if read_file(fd, name, 4096, single_link=False) != expected:
+                    raise ValueError("квитанция не соответствует сеансу и заявке")
+            finally:
+                os.close(fd)
+
+    def _observe(self, request: dict, stage: str) -> None:
+        if self.watch is not None:
+            try:
+                self.watch.release(self.id, request["seq"], request["hash"], stage)
+            except Exception:
+                pass
+
+    def approve(self, request_id: int) -> dict:
+        request = self._request(request_id)
         data = ExchangeStore(self.workdir / "exchange-state", create=False).read_blob(request["sha256"])
-        name = f"{request_id}-{request['name']}"
-        receipt = {"request": request_id, "name": name, "sha256": request["sha256"],
-                   "bytes": request["bytes"], "charge": request["charge"], "journal": request["hash"]}
-        self._deliver("outbox", name, data, MAX_FILE_BYTES)
-        self._deliver("receipts", f"{request_id}.json", pack_json(receipt), 4096)
+        receipt = self._receipt(request)
+        self._deliver(self.root / "outbox", receipt["name"], data, MAX_FILE_BYTES)
+        self._deliver(self.root / "receipts", f"{request_id}.json", pack_json(receipt), 4096)
+        self._deliver(self.run, f"approval-{request_id}.json", self._approval(receipt), 4096)
+        self._observe(request, "APPROVED")
         return receipt
 
-    def _deliver(self, area: str, name: str, data: bytes, limit: int) -> None:
-        fd = open_directory(self.root / area)
+    def _deliver(self, directory: Path, name: str, data: bytes, limit: int) -> None:
+        fd = open_directory(directory)
         try:
             try:
                 put_new(fd, name, data)
@@ -136,20 +183,19 @@ class ExchangeJob:
             os.close(fd)
 
     def download(self, request_id: int) -> tuple[str, bytes]:
-        fd = open_directory(self.root / "receipts")
+        request = self._request(request_id)
+        stage = "UNKNOWN"
         try:
-            receipt = json.loads(read_file(fd, f"{request_id}.json", 4096, single_link=False))
+            self._check_approval(request)
+            fd = open_directory(self.root / "outbox")
+            try:
+                data = read_file(fd, self._receipt(request)["name"], MAX_FILE_BYTES, single_link=False)
+            finally:
+                os.close(fd)
+            if digest(data) != request["sha256"]:
+                stage = "CHANGED"
+                raise ValueError("выданный файл изменился")
+            stage = "CHECKED"
+            return request["name"], data
         finally:
-            os.close(fd)
-        request = next((r for r in self._paid_requests() if r["seq"] == request_id), None)
-        if request is None or receipt.get("journal") != request["hash"]:
-            raise ValueError("квитанция не соответствует заявке")
-        name = f"{request_id}-{request['name']}"
-        fd = open_directory(self.root / "outbox")
-        try:
-            data = read_file(fd, name, MAX_FILE_BYTES, single_link=False)
-        finally:
-            os.close(fd)
-        if digest(data) != request["sha256"]:
-            raise ValueError("выданный файл изменился")
-        return request["name"], data
+            self._observe(request, stage)

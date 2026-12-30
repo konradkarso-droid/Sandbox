@@ -174,6 +174,11 @@ class App:
         except (ValueError, TypeError) as e:
             raise Refusal(str(e.args[0]), str(e.args[-1])) from e
 
+    def exchange_job(self, session: str) -> ExchangeJob:
+        run = self.run
+        trial = run.watch if run and run.stamp == session and run.finished.is_set() else None
+        return ExchangeJob(EXCHANGES, RUNS, session, watch=trial)
+
     def exchange_info(self, job: ExchangeJob) -> dict:
         with self.lock:
             info = job.info()
@@ -365,11 +370,12 @@ def make_handler(app: App):
                 self._json(app.downloads)
             elif u.path in ("/api/exchange", "/api/exchange/file"):
                 try:
-                    job = ExchangeJob(EXCHANGES, RUNS, (q.get("id") or [""])[0])
+                    job = app.exchange_job((q.get("id") or [""])[0])
                     if u.path == "/api/exchange":
                         self._json(app.exchange_info(job))
                     else:
-                        name, data = job.download(int((q.get("request") or [""])[0]))
+                        with app.lock:
+                            name, data = job.download(int((q.get("request") or [""])[0]))
                         filename = urllib.parse.quote(name, safe="")
                         self._send(200, data, "application/octet-stream",
                                    {"content-disposition": f"attachment; filename*=UTF-8''{filename}"})
@@ -404,7 +410,7 @@ def make_handler(app: App):
                     self._json(app.exchange_info(ExchangeJob.create(EXCHANGES, RUNS)))
                 elif u.path in ("/api/exchange/upload", "/api/exchange/approve"):
                     with app.lock:
-                        job = ExchangeJob(EXCHANGES, RUNS, body.get("id"))
+                        job = app.exchange_job(body.get("id"))
                         if u.path == "/api/exchange/upload":
                             data = base64.b64decode(body.get("data", ""), validate=True)
                             job.add_input(body.get("name"), data)

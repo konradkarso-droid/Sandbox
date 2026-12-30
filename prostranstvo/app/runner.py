@@ -46,7 +46,7 @@ from app.bridge import Bridge, LocalModels, question_mark
 from app.checkpoint import NAME as CHECKPOINT, matches as matches_checkpoint
 from app.cloud import Cloud, cloud_destination
 from app.exchange import valid_session
-from app.forge_watch import Trial
+from app.forge_watch import Proposal, Trial
 from app.gateway import Consent, Gateway
 from app.worker import IsolatedDriver
 from core.model_world import W6
@@ -665,7 +665,9 @@ class Run(threading.Thread):
                 if self.watch is not None and not broken and laws.get(exchange_observer.LAW, (NA,))[0] == HOLDS:
                     try:
                         snapshots = tuple(row["sha256"] for row in rows if row["kind"] == "снимок обмена")
-                        events = ((row["kind"], row.get("tool"), row.get("file_id")) for row in rows)
+                        events = ((row["kind"], row.get("tool"),
+                                   Proposal(row["seq"], row["hash"]) if row.get("tool") == "files.publish"
+                                   else row.get("file_id")) for row in rows)
                         self.watch.observe(snapshots, events)
                     except Exception:
                         self.watch = None
