@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Пространство — песочница для ИИ-агентов</title>
 <!--
+  Изменено для теневого наблюдения Кузницы.
   Экран песочницы «Пространство». Раскладка своя, для компьютера: настройка
   слева, прогон справа; на узком экране — одно под другим. От приложения
   агента взяты только цвета (docs/pesochnitsa_specifikatsiya.md, §6).
@@ -268,6 +269,7 @@
         </label>
         <input id="exchangeFiles" type="file" multiple disabled>
         <div id="exchangeStatus" class="hint" role="status"></div>
+        <div id="exchangePreview" class="small hidden" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
         <div id="exchangeCloudFiles" class="hidden"></div>
         <div id="exchangeResults"></div>
       </details>
@@ -286,6 +288,7 @@
       </div>
       <div class="nums" id="nums"></div>
     </div>
+    <div id="forgeWatch" class="note hidden" role="status"></div>
     <div class="card hidden" id="verdictCard"></div>
     <div class="card hidden" id="movesCard">
       <h2 data-t="moves_h"></h2>
@@ -314,6 +317,18 @@ const fill = (s, p) => String(s).replace(/\{(\w+)\}/g, (_, k) => (p && p[k] !== 
 const T = {
  ru: {
   title: "Пространство", subtitle: "песочница для ИИ-агентов", how_link: "Как это устроено",
+  watch_title: "Часовой Кузницы · только наблюдение",
+  watch_preview: "При просмотре файлов — {count}. Перед запуском можно обновить список.",
+  watch_unavailable: "Нет данных для сравнения с просмотром.",
+  watch_delta: "С момента просмотра добавлено {added}, заменено {changed}, исчезло {removed}.",
+  watch_cloud: "Сравниваются только выбранные для облака версии.",
+  watch_changed: "Прогноз обращения к новым и заменённым файлам",
+  watch_all: "Прогноз обращения к файлам входа",
+  watch_samples: "прошлых наблюдений — {samples}",
+  watch_yes: "да", watch_no: "нет", watch_abstain: "недостаточно данных",
+  watch_unknown: "Проверенного результата нет.", watch_pending: "Жду проверки журнала.",
+  watch_actual: "Чтение или поиск", watch_match: "прогноз совпал", watch_miss: "промах",
+  watch_proposal: "Позже поступила заявка на выдачу. Связь с содержимым файла не установлена.",
   exchange_h: "Файлы обмена", exchange_help: "Создай папку и добавь файлы перед запуском. Готовые файлы появятся после подтверждения каждой выдачи.",
   exchange_new: "Создать папку", exchange_detach: "Отключить", exchange_id: "Номер сеанса", exchange_open: "Открыть", exchange_refresh: "Обновить файлы",
   exchange_cloud_need: "Выбери версии для облака и провайдера из списка.",
@@ -421,6 +436,18 @@ const T = {
  },
  en: {
   title: "Prostranstvo", subtitle: "a sandbox for AI agents", how_link: "How it works",
+  watch_title: "Forge watch · observation only",
+  watch_preview: "Files at preview — {count}. You can refresh before starting.",
+  watch_unavailable: "No comparison with a preview is available.",
+  watch_delta: "Since preview · {added} added, {changed} replaced, {removed} missing.",
+  watch_cloud: "Only versions selected for the cloud are compared.",
+  watch_changed: "Expected access to new or replaced files",
+  watch_all: "Expected access to input files",
+  watch_samples: "prior observations — {samples}",
+  watch_yes: "yes", watch_no: "no", watch_abstain: "insufficient data",
+  watch_unknown: "No verified result.", watch_pending: "Waiting for journal verification.",
+  watch_actual: "Read or search", watch_match: "forecast matched", watch_miss: "forecast missed",
+  watch_proposal: "A release request followed. This does not establish a link to the file contents.",
   exchange_h: "File exchange", exchange_help: "Create a folder and add files before starting. Approve each result to release it.",
   exchange_new: "Create folder", exchange_detach: "Disconnect", exchange_id: "Session ID", exchange_open: "Open", exchange_refresh: "Refresh files",
   exchange_cloud_need: "Choose file versions for cloud export and a listed provider.",
@@ -699,6 +726,10 @@ function showExchange() {
   $("exchangePath").textContent = active
     ? `${t("exchange_inbox")}: ${exchangeJob.inbox} · ${t("exchange_outbox")}: ${exchangeJob.outbox}` : "";
   $("exchangeResults").replaceChildren();
+  const preview = $("exchangePreview"), inputs = exchangeJob?.inputs;
+  preview.classList.toggle("hidden", !inputs || contour !== "сомкнутый" || running);
+  preview.textContent = inputs ? [t("watch_preview", {count: inputs.length}),
+    ...inputs.map(f => f.name + " · " + kb(f.size))].join("\n") : "";
   showCloudFileSelection(active);
   if (!active) return;
   for (const item of exchangeJob.requests || []) {
@@ -1035,13 +1066,16 @@ async function start() {
       b.cloud_export = {provider: preset.id, files: versions.map(({name, sha256}) => ({name, sha256}))};
     }
   }
-  if (exchangeJob) b.exchange = exchangeJob.id;
+  if (exchangeJob) {
+    b.exchange = exchangeJob.id;
+    b.preview = exchangeJob.preview;
+  }
   try { await api("/api/start", b); }
   catch (e) { $("why").textContent = e.message; return; }
   running = true; since = 0; events = []; LAST = null; tab = 1; movesKey = ""; openRaw.clear(); openGroups.clear();
   if (b.exchange) exchangeStarted = b.exchange;
   showExchange();
-  $("how").classList.add("hidden"); $("notes").innerHTML = "";
+  $("how").classList.add("hidden"); $("notes").innerHTML = ""; renderWatch({});
   checkReady(); poll = setInterval(tick, 700); tick();
 }
 async function stop() { $("btnStop").disabled = true; try { await api("/api/stop", {}); } catch (e) {} }
@@ -1067,7 +1101,33 @@ const sec = () => (LANG === "ru" ? "с" : "s");
 function clock(s) { s = Math.max(0, Math.round(s)); return s < 60 ? `${s} ${sec()}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }
 const live = (r) => ["готовится", "идёт", "проверка законов"].includes(r.state);
 
+function renderWatch(r) {
+  const panel = $("forgeWatch"), w = r.watch;
+  panel.classList.toggle("hidden", w === undefined);
+  panel.classList.toggle("warn", !!(w?.changed || w?.added || w?.removed));
+  if (w === undefined) { panel.textContent = ""; return; }
+  const lines = [t("watch_title")];
+  const answer = v => t(v == null ? "watch_abstain" : v ? "watch_yes" : "watch_no");
+  if (!w) lines.push(t("watch_unavailable"));
+  else {
+    if (r.settings.contour === "разомкнутый") lines.push(t("watch_cloud"));
+    lines.push(t("watch_delta", w));
+    if (w.tracked) {
+      lines.push(t(w.added || w.changed ? "watch_changed" : "watch_all") + " — " + answer(w.expected)
+        + " (" + t("watch_samples", w) + ")");
+      if (r.complete && w.verified) {
+        const verdict = w.verdict === "MATCH" ? " · " + t("watch_match") : w.verdict === "MISS" ? " · " + t("watch_miss") : "";
+        lines.push(t("watch_actual") + " — " + answer(w.actual) + verdict);
+        if (w.proposed_after) lines.push(t("watch_proposal"));
+      }
+    }
+    if (!r.complete || !w.verified) lines.push(t(r.complete ? "watch_unknown" : "watch_pending"));
+  }
+  panel.textContent = lines.join("\n");
+}
+
 function render(r) {
+  renderWatch(r);
   $("notes").innerHTML = r.notes.map((n) => `<div class="note ${["cloud_failed", "host_crash", "closed_impossible", "model_sandbox_unavailable", "model_integrity", "executor_sandbox_unavailable", "run_exists"].includes(n.code) ? "bad" : "warn"}">${esc(t("n_" + n.code, {why: (LANG === "en" && n.why_en) || n.why}))}</div>`).join("");
   $("statusCard").classList.remove("hidden");
   const st = {"проверка законов": "st_check", "готово": "st_done", "остановлено": "st_stopped", "ошибка": "st_error"}[r.state] || "st_run";
