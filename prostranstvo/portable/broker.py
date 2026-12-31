@@ -45,10 +45,11 @@ def execute(raw):
         raise RuntimeError("probe-" + reply[1])
     if type(reply) is not list or len(reply) != 2 or code != 0 or reply[0] != order[0]:
         raise RuntimeError("worker-blocked")
-    if order[0] == "CALC1":
+    if order[0] in ("CALC1", "CALC2"):
+        limit = 100 ** ((len(order[1]) + 1) // 2)
         values = reply[1]
         if (type(values) is not list or len(values) != len(order[2])
-                or not all(chain.integer(x) and abs(x) <= 100 ** len(order[2][0]) for x in values)):
+                or not all(chain.integer(x) and abs(x) <= limit for x in values)):
             raise RuntimeError("worker-blocked")
     elif order[0] == "STOCK1":
         values = reply[1]
@@ -72,6 +73,8 @@ def main(args):
                     raise RuntimeError("control")
             if execute(b'["STOCK1",9,[-11,8,-17,-1,7]]') != [-1, 17, 0, -1, 7]:
                 raise RuntimeError("stock-control")
+            if execute(b'["CALC2","aa*b*c+d-",[[4,3,7,5],[-3,2,6,9]]]') != [50, 15]:
+                raise RuntimeError("repeat-control")
             print("READY INT1", sys.platform, platform.release(), platform.version())
         elif args == ["--run"]:
             raw = sys.stdin.buffer.read(1025)
