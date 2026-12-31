@@ -11,6 +11,16 @@ from portable import broker, chain, package, worker
 ORDER = b'["INT1",7,[["MULTIPLY",3],["ADD",5]]]'
 
 
+# Добавлена проверка сообщений обмена в штатном коде экрана.
+class WatchDisplayTest(unittest.TestCase):
+    def test_watch_display_offline(self):
+        import shutil
+        import subprocess
+        if not shutil.which("node"):
+            self.skipTest("для проверки экрана нужен Node.js")
+        subprocess.run(["node", Path(__file__).with_name("watch_display.js")], check=True, timeout=15)
+
+
 class PortableTest(unittest.TestCase):
     def test_batch_is_one_process_without_oracles(self):
         raw = b'["CALC1","ab*c+d-",[[12,3,5,2],[17,5,3,4]]]'

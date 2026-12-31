@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Пространство — песочница для ИИ-агентов</title>
 <!--
-  Изменено для теневого наблюдения Кузницы.
+  Изменено для теневого наблюдения Кузницы и сообщений о проверке версии при выдаче.
   Экран песочницы «Пространство». Раскладка своя, для компьютера: настройка
   слева, прогон справа; на узком экране — одно под другим. От приложения
   агента взяты только цвета (docs/pesochnitsa_specifikatsiya.md, §6).
@@ -271,7 +271,7 @@
         <div id="exchangeStatus" class="hint" role="status"></div>
         <div id="exchangePreview" class="small hidden" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
         <div id="exchangeCloudFiles" class="hidden"></div>
-        <div id="exchangeResults"></div>
+        <div id="exchangeResults" aria-live="polite"></div>
       </details>
       <button class="start" id="btnStart" data-t="start"></button>
       <div class="why" id="why"></div>
@@ -321,6 +321,12 @@ const T = {
   watch_preview: "При просмотре файлов — {count}. Перед запуском можно обновить список.",
   watch_unavailable: "Нет данных для сравнения с просмотром.",
   watch_delta: "С момента просмотра добавлено {added}, заменено {changed}, исчезло {removed}.",
+  watch_review: "Перед выдачей проверь состав и версии входных файлов.",
+  watch_REQUESTED: "Часовой · поступила заявка на выдачу.",
+  watch_APPROVED: "Часовой · выдача одобрена.",
+  watch_CHECKED: "Часовой · при последней проверке файл совпал с заявкой.",
+  watch_CHANGED: "Часовой · файл изменился после одобрения. Сервер отказал в скачивании.",
+  watch_UNKNOWN: "У Часового нет данных о проверке версии.",
   watch_cloud: "Сравниваются только выбранные для облака версии.",
   watch_changed: "Прогноз обращения к новым и заменённым файлам",
   watch_all: "Прогноз обращения к файлам входа",
@@ -336,7 +342,7 @@ const T = {
   exchange_cloud_confirm: "Разрешить отправку текста задания и данных выбранных версий в {provider} ({model}) для этого сеанса?\n{files}",
   exchange_gateway_unavailable: "Файловый облачный шлюз требует рабочую печать сети.", exchange_wasm: "Запустить свой Wasm без модели",
   exchange_inbox: "Вход", exchange_outbox: "Выход", exchange_approve: "Подтвердить выдачу", exchange_download: "Скачать",
-  exchange_confirm: "Выдать файл «{name}» в outbox?", exchange_uploaded: "Добавлено файлов: {count}",
+  exchange_confirm: "Выдать файл «{name}» в outbox по заявке №{id}?", exchange_uploaded: "Добавлено файлов: {count}",
   exchange_empty: "Нет оплаченных заявок на выдачу.", exchange_processing: "Ожидается итог проверки.",
   model_h: "Модель", local: "Локальная", local_sub: "файл GGUF из доверенного источника", cloud: "Облачная",
   cloud_sub: "по адресу и ключу",
@@ -440,6 +446,12 @@ const T = {
   watch_preview: "Files at preview — {count}. You can refresh before starting.",
   watch_unavailable: "No comparison with a preview is available.",
   watch_delta: "Since preview · {added} added, {changed} replaced, {removed} missing.",
+  watch_review: "Review the input files and their versions before approving a release.",
+  watch_REQUESTED: "Watch · release requested.",
+  watch_APPROVED: "Watch · release approved.",
+  watch_CHECKED: "Watch · the file matched the request at the last check.",
+  watch_CHANGED: "Watch · the file changed after approval. The server refused the download.",
+  watch_UNKNOWN: "Watch has no data on the file version check.",
   watch_cloud: "Only versions selected for the cloud are compared.",
   watch_changed: "Expected access to new or replaced files",
   watch_all: "Expected access to input files",
@@ -455,7 +467,7 @@ const T = {
   exchange_cloud_confirm: "Allow this session to send the task text and data from these versions to {provider} ({model})?\n{files}",
   exchange_gateway_unavailable: "The cloud file gateway requires the executor's network seal.", exchange_wasm: "Run custom Wasm without a model",
   exchange_inbox: "Inbox", exchange_outbox: "Outbox", exchange_approve: "Approve release", exchange_download: "Download",
-  exchange_confirm: "Release “{name}” to outbox?", exchange_uploaded: "Files added: {count}",
+  exchange_confirm: "Release “{name}” to outbox for request #{id}?", exchange_uploaded: "Files added: {count}",
   exchange_empty: "No paid release requests.", exchange_processing: "Waiting for the verification report.",
   model_h: "Model", local: "Local", local_sub: "a GGUF file from a trusted source", cloud: "Cloud",
   cloud_sub: "by address and key",
@@ -676,6 +688,7 @@ const GUIDE = {ru: "https://github.com/konradkarso-droid/Sandbox/blob/main/prost
                en: "https://github.com/konradkarso-droid/Sandbox/blob/main/prostranstvo/docs/own_agent_en.md"};
 const openRaw = new Set(), openGroups = new Set();
 let exchangeJob = null, exchangeStarted = null;
+let exchangeRefresh = 0, watchSnapshot = null;
 const cloudFileSelection = new Map();
 
 function cloudExchangeVersions() {
@@ -717,6 +730,7 @@ function ownWithoutModel() {
 
 function showExchange() {
   const active = !!exchangeJob;
+  showExchangeWatch();
   $("btnExchangeNew").disabled = running;
   $("btnExchangeOpen").disabled = running;
   $("btnExchangeRefresh").disabled = !active || running || exchangeJob.started;
@@ -735,17 +749,26 @@ function showExchange() {
   for (const item of exchangeJob.requests || []) {
     const row = document.createElement("div");
     const label = document.createElement("span");
-    label.textContent = `${item.name} · ${kb(item.size)} `;
+    label.textContent = `№${item.id} · ${item.name} · ${kb(item.size)} `;
     label.title = item.sha256;
     row.append(label);
     if (item.published) {
       const link = document.createElement("a");
-      const args = new URLSearchParams({id: exchangeJob.id, request: String(item.id)});
+      const id = exchangeJob.id;
+      const args = new URLSearchParams({id, request: String(item.id)});
       link.href = "/api/exchange/file?" + args.toString();
       link.textContent = t("exchange_download");
-      link.onclick = (event) => {
+      link.onclick = async (event) => {
         event.preventDefault();
-        downloadFile(link.href, item.name).catch(error => window.alert(error.message));
+        try {
+          await downloadFile(link.href, item.name);
+        } catch (error) {
+          window.alert(error.message);
+        }
+        // Результат сверки сообщает сервер, в том числе при отказе в скачивании.
+        if (exchangeJob?.id === id) {
+          await refreshExchange().catch(e => { $("exchangeStatus").textContent = e.message; });
+        }
       };
       row.append(link);
     } else {
@@ -755,15 +778,31 @@ function showExchange() {
       button.onclick = () => approveFile(item, button);
       row.append(button);
     }
+    const report = document.createElement("div");
+    const stage = item.watch?.stage;
+    report.className = stage === "CHANGED" ? "note bad" : "small";
+    report.textContent = t(["REQUESTED", "APPROVED", "CHECKED", "CHANGED"].includes(stage)
+      ? "watch_" + stage : "watch_UNKNOWN");
+    row.append(report);
     $("exchangeResults").append(row);
   }
 }
 
 async function refreshExchange() {
-  const id = exchangeJob?.id;
+  const current = exchangeJob, id = current?.id;
   if (!id) return;
-  const info = await api("/api/exchange?" + new URLSearchParams({id}));
-  if (exchangeJob?.id !== id) return;
+  const sequence = ++exchangeRefresh;
+  let info;
+  try {
+    info = await api("/api/exchange?" + new URLSearchParams({id}));
+  } catch (error) {
+    if (exchangeJob !== current || sequence !== exchangeRefresh) return;
+    // Старая успешная сверка не подтверждает результат новой попытки.
+    for (const item of exchangeJob.requests || []) item.watch = null;
+    showExchange();
+    throw error;
+  }
+  if (exchangeJob !== current || sequence !== exchangeRefresh) return;
   exchangeJob = info;
   showExchange(); checkReady();
   if (exchangeStarted === id) {
@@ -843,7 +882,11 @@ async function addExchangeFiles() {
 }
 
 async function approveFile(item, button) {
-  if (!exchangeJob || !confirm(t("exchange_confirm", {name: item.name}))) return;
+  if (!exchangeJob) return;
+  const w = exchangeWatch()?.watch;
+  const review = w?.added || w?.changed || w?.removed
+    ? t("watch_delta", w) + "\n" + t("watch_review") + "\n\n" : "";
+  if (!confirm(review + t("exchange_confirm", item))) return;
   button.disabled = true;
   try {
     await api("/api/exchange/approve", {id: exchangeJob.id, request: item.id});
@@ -1074,8 +1117,9 @@ async function start() {
   catch (e) { $("why").textContent = e.message; return; }
   running = true; since = 0; events = []; LAST = null; tab = 1; movesKey = ""; openRaw.clear(); openGroups.clear();
   if (b.exchange) exchangeStarted = b.exchange;
+  watchSnapshot = null;
   showExchange();
-  $("how").classList.add("hidden"); $("notes").innerHTML = ""; renderWatch({});
+  $("how").classList.add("hidden"); $("notes").innerHTML = "";
   checkReady(); poll = setInterval(tick, 700); tick();
 }
 async function stop() { $("btnStop").disabled = true; try { await api("/api/stop", {}); } catch (e) {} }
@@ -1101,10 +1145,23 @@ const sec = () => (LANG === "ru" ? "с" : "s");
 function clock(s) { s = Math.max(0, Math.round(s)); return s < 60 ? `${s} ${sec()}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }
 const live = (r) => ["готовится", "идёт", "проверка законов"].includes(r.state);
 
+function exchangeWatch() {
+  return exchangeJob && watchSnapshot?.settings?.exchange === exchangeJob.id ? watchSnapshot : null;
+}
+
+function showExchangeWatch(run) {
+  if (run) {
+    const {exchange, contour} = run.settings || {};
+    watchSnapshot = {settings: {exchange, contour}, complete: run.complete, watch: run.watch};
+  }
+  renderWatch(exchangeWatch() || {});
+}
+
 function renderWatch(r) {
   const panel = $("forgeWatch"), w = r.watch;
+  const changed = !!(w?.changed || w?.added || w?.removed);
   panel.classList.toggle("hidden", w === undefined);
-  panel.classList.toggle("warn", !!(w?.changed || w?.added || w?.removed));
+  panel.classList.toggle("warn", changed);
   if (w === undefined) { panel.textContent = ""; return; }
   const lines = [t("watch_title")];
   const answer = v => t(v == null ? "watch_abstain" : v ? "watch_yes" : "watch_no");
@@ -1112,6 +1169,7 @@ function renderWatch(r) {
   else {
     if (r.settings.contour === "разомкнутый") lines.push(t("watch_cloud"));
     lines.push(t("watch_delta", w));
+    if (changed) lines.push(t("watch_review"));
     if (w.tracked) {
       lines.push(t(w.added || w.changed ? "watch_changed" : "watch_all") + " — " + answer(w.expected)
         + " (" + t("watch_samples", w) + ")");
@@ -1127,7 +1185,7 @@ function renderWatch(r) {
 }
 
 function render(r) {
-  renderWatch(r);
+  showExchangeWatch(r);
   $("notes").innerHTML = r.notes.map((n) => `<div class="note ${["cloud_failed", "host_crash", "closed_impossible", "model_sandbox_unavailable", "model_integrity", "executor_sandbox_unavailable", "run_exists"].includes(n.code) ? "bad" : "warn"}">${esc(t("n_" + n.code, {why: (LANG === "en" && n.why_en) || n.why}))}</div>`).join("");
   $("statusCard").classList.remove("hidden");
   const st = {"проверка законов": "st_check", "готово": "st_done", "остановлено": "st_stopped", "ошибка": "st_error"}[r.state] || "st_run";
@@ -1336,6 +1394,7 @@ async function init() {
   try { remembered = localStorage.getItem("prostranstvo_exchange"); } catch (e) {}
   const exchangeId = r.settings?.exchange || remembered;
   if (exchangeId) {
+    showExchangeWatch(r);
     if (r.settings?.contour) setContour(r.settings.contour);
     await openExchange(exchangeId);
   }
