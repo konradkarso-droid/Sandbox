@@ -1,4 +1,4 @@
-# Изменено для сопоставления заявок, одобрений и проверок скачивания.
+# Изменено для сопоставления заявок, одобрений и пропусков проверки скачивания.
 """Теневой часовой Кузницы. Наблюдение за входом, оплаченными обращениями и выдачей.
 
 Зеркало повторяет четыре исхода RepairMirror.Check. Память ограничена
@@ -113,10 +113,15 @@ class Trial:
             if self.forecast.targets:
                 self._history.append(self._fact.accessed)
 
+    def _release_for(self, session: str, key: Proposal) -> Release | None:
+        if session != self._session or self._fact is None:
+            return None
+        return self._releases.get(key)
+
     def release(self, session: str, request: int, journal: str, stage: str) -> None:
         key = Proposal(request, journal)
-        item = self._releases.get(key)
-        if session != self._session or self._fact is None or item is None:
+        item = self._release_for(session, key)
+        if item is None:
             return
         if stage == "APPROVED":
             self._releases[key] = replace(item, approved=True, stage=stage)
@@ -125,9 +130,18 @@ class Trial:
             outcome = stage if item.approved and stage in ("CHECKED", "CHANGED") else "UNKNOWN"
             self._releases[key] = replace(item, stage=outcome)
 
+    def missed_release(self, session: str, request: int, journal: str, stage: str) -> None:
+        # Не повторяем сбойную запись. Пропуск скачивания не отменяет уже
+        # увиденное одобрение, а пропуск самого одобрения оставляет пробел.
+        key = Proposal(request, journal)
+        item = self._release_for(session, key)
+        if item is not None:
+            approved = item.approved and stage != "APPROVED"
+            self._releases[key] = Release(item.after, approved=approved, stage="UNKNOWN")
+
     def release_report(self, session: str, request: int, journal: str, published: bool) -> dict:
-        item = self._releases.get(Proposal(request, journal))
-        if session != self._session or self._fact is None or item is None:
+        item = self._release_for(session, Proposal(request, journal))
+        if item is None:
             return dict(after=None, stage="UNKNOWN")
         return dict(after=item.after, stage=item.stage if item.approved == published else "UNKNOWN")
 

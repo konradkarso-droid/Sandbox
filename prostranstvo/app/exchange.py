@@ -1,4 +1,4 @@
-# Изменено для проверки одобрения на стороне ведущего и наблюдения за выдачей.
+# Изменено для проверки одобрения ведущим и учёта пропущенных наблюдений выдачи.
 """Папки обмена и получатель outbox, управляемые пользователем.
 
 Подтверждение касается одной оплаченной заявки на неизменяемую версию
@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -158,7 +159,10 @@ class ExchangeJob:
             try:
                 self.watch.release(self.id, request["seq"], request["hash"], stage)
             except Exception:
-                pass
+                # Старая сверка не описывает эту попытку. Сбой самого
+                # Часового не должен подменить ответ получателя.
+                with suppress(Exception):
+                    self.watch.missed_release(self.id, request["seq"], request["hash"], stage)
 
     def approve(self, request_id: int) -> dict:
         request = self._request(request_id)
