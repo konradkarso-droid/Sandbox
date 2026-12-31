@@ -63,14 +63,18 @@ def identifier(name):
     return type(name) is str and bool(name) and name == name.strip()
 
 
+def valid_context(c):
+    return (type(c) is Context and all(map(identifier, (c.user, c.task, c.rules)))
+            and all(type(flag) is bool for flag in (c.cloud, c.custom, c.changed)))
+
+
 def valid(trace):
     if (type(trace) is not Trace or type(trace.event) is not Event or trace.direct is not True
             or not identifier(trace.source) or not identifier(trace.packet)):
         return False
     event = trace.event
-    c, p = event.context, event.proposal
-    return (type(c) is Context and all(map(identifier, (c.user, c.task, c.rules, event.session)))
-            and all(type(flag) is bool for flag in (c.cloud, c.custom, c.changed))
+    p = event.proposal
+    return (valid_context(event.context) and identifier(event.session)
             and is_digest(event.manifest) and type(event.target) is int and 1 <= event.target <= MAX_FILES
             and type(p) is fw.Proposal and type(p.request) is int and p.request > 0 and is_digest(p.journal))
 
