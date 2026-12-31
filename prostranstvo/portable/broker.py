@@ -50,6 +50,11 @@ def execute(raw):
         if (type(values) is not list or len(values) != len(order[2])
                 or not all(chain.integer(x) and abs(x) <= 100 ** len(order[2][0]) for x in values)):
             raise RuntimeError("worker-blocked")
+    elif order[0] == "STOCK1":
+        values = reply[1]
+        if (type(values) is not list or len(values) != len(order[2])
+                or not all(chain.integer(x) and x >= -1 for x in values)):
+            raise RuntimeError("worker-blocked")
     elif not chain.integer(reply[1]):
         raise RuntimeError("worker-blocked")
     return reply[1]
@@ -65,11 +70,14 @@ def main(args):
                                   (b'["INT1",2147483647,[["ADD",1],["CLAMP",-9,9]]]', -9)):
                 if execute(raw) != expected:
                     raise RuntimeError("control")
+            if execute(b'["STOCK1",9,[-11,8,-17,-1,7]]') != [-1, 17, 0, -1, 7]:
+                raise RuntimeError("stock-control")
             print("READY INT1", sys.platform, platform.release(), platform.version())
         elif args == ["--run"]:
-            result = execute(sys.stdin.buffer.read(1025))
+            raw = sys.stdin.buffer.read(1025)
+            result = execute(raw)
             if type(result) is list:
-                print("CALC1", *result)
+                print(chain.decode(raw)[0], *result)
             else:
                 print("INT1", result)
         else:

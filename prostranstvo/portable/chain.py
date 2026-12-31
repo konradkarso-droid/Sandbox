@@ -10,6 +10,13 @@ def decode(raw):
     if not isinstance(raw, bytes) or len(raw) > 1024:
         raise ValueError("size")
     data = json.loads(raw.decode("ascii"))
+    if type(data) is list and len(data) == 3 and data[0] == "STOCK1":
+        _, initial, moves = data
+        if (not integer(initial) or initial < 0 or type(moves) is not list
+                or not 1 <= len(moves) <= 16
+                or not all(integer(x) and 0 < abs(x) <= 2147483647 for x in moves)):
+            raise ValueError("stock")
+        return data
     if type(data) is list and len(data) == 3 and data[0] == "CALC1":
         validate_calculator(data[1], data[2])
         return data
@@ -74,6 +81,18 @@ def calculate(formula, row):
 
 
 def apply(order):
+    if order[0] == "STOCK1":
+        _, balance, moves = order
+        values = []
+        for amount in moves:
+            if balance + amount < 0:
+                values.append(-1)  # отказ, прежний остаток сохраняется
+            else:
+                balance += amount
+                if not integer(balance):
+                    raise ValueError("stock overflow")
+                values.append(balance)
+        return values
     if order[0] == "CALC1":
         return [calculate(order[1], row) for row in order[2]]
     _, x, steps = order
