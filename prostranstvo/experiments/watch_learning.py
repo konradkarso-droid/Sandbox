@@ -14,6 +14,8 @@ from experiments import watch_origins as w
 
 # Весь опыт живёт в памяти. Не вытесняем запреты на повтор и отзыв.
 LIMIT = 128
+# Для сверки длительности нужны до шести прежних и восьми новых фактов.
+SUPPORT = fw.WINDOW + 2
 
 
 @dataclass(frozen=True)
@@ -29,11 +31,14 @@ class History:
         self._packets: set[str] = set()
         self._revoked: set[str] = set()
 
-    def recent(self, context):
-        if not w.valid_context(context):
+    def recent(self, context, *, limit=fw.WINDOW):
+        if not w.valid_context(context) or limit not in (fw.WINDOW, SUPPORT):
             return ()
         return tuple(item.code[1] for item in self._closed.values()
-                     if item and item.receipt.trace.event.context == context)[-fw.WINDOW:]
+                     if item and item.receipt.trace.event.context == context)[-limit:]
+
+    def predict(self, context):
+        return forecast(self.recent(context, limit=SUPPORT))
 
     def revoke(self, session):
         # Отзыв убирает вклад в будущие прогнозы, включая повторную подачу.
@@ -65,12 +70,25 @@ class History:
         return status
 
 
-def forecast(values):
-    """Три метода видят одно и то же окно перед началом сеанса."""
-    long = fw.predict(values)
+def forecast(values, *, diagnostic=False):
+    """Сначала сохраняем исходный прогноз. Варианты используют одни расчёты."""
+    window = fw.predict(values[-fw.WINDOW:])
     short = fw.predict(values[-3:])
-    return {"window": long, "last": values[-1] if values else None,
-            "scale": short if short is not None else long}
+    scale = short if short is not None else window
+    one = two = both = window
+    if len(values) >= fw.WINDOW and window is None:
+        one = short
+        if short is not None and fw.predict(values[-6:-3]) is short:
+            two = short
+            # При девяти одинаковых ответах окно уже определилось.
+            length = 6
+            while length < 8 and values[-length - 1] is short:
+                length += 1
+            if tuple(values[-length - 6:-length]) == (not short,) * 6:
+                both = short
+    if diagnostic:
+        return dict(window=window, scale=scale, one=one, two=two, both=both)
+    return dict(window=window, last=values[-1] if values else None, scale=scale, both=both)
 
 
 def scenarios():
@@ -105,7 +123,7 @@ def run():
         alerts = 0
         for i, actual in enumerate(events):
             context = replace(base, changed=i in replacements)
-            guesses = forecast(book.recent(context))
+            guesses = book.predict(context)
             status = session(book, context, i, actual)
             # Уведомление лишь о расхождении показаний. Промах не поднимает тревогу.
             alerts += status in ("changed", "different")
