@@ -1,4 +1,5 @@
-"""Теневой часовой Кузницы. Только наблюдение за входом и оплаченными обращениями.
+# Изменено для сопоставления заявок, одобрений и проверок скачивания.
+"""Теневой часовой Кузницы. Наблюдение за входом, оплаченными обращениями и выдачей.
 
 Зеркало повторяет четыре исхода RepairMirror.Check. Память ограничена
 процессом экрана. Метки просмотра не являются полномочиями или согласием.
@@ -7,7 +8,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import secrets
 from typing import Iterable
 
@@ -16,7 +17,23 @@ from env.exchange import digest
 PREVIEWS = 32
 WINDOW = 12
 Versions = tuple[tuple[str, str], ...]
-Event = tuple[str, str | None, int | None]
+
+
+@dataclass(frozen=True)
+class Proposal:
+    request: int
+    # Отпечаток записи включает номер заявки, версию файла и предыдущую запись.
+    journal: str
+
+
+@dataclass(frozen=True)
+class Release:
+    after: str | None
+    approved: bool = False
+    stage: str = "REQUESTED"
+
+
+Event = tuple[str, str | None, int | Proposal | None]
 
 
 def versions(manifest: list[dict]) -> Versions:
@@ -61,7 +78,9 @@ class Fact:
 
 
 class Trial:
-    def __init__(self, forecast: Forecast, history: deque[bool]):
+    def __init__(self, session: str, forecast: Forecast, history: deque[bool]):
+        self._session = session
+        self._releases: dict[Proposal, Release] = {}
         self.forecast = forecast
         self._history = history
         self._pending: Fact | None = None
@@ -69,17 +88,23 @@ class Trial:
 
     def observe(self, snapshots: tuple[str, ...], events: Iterable[Event]) -> None:
         # Доверяем только проверенному журналу с тем же единственным снимком.
-        if snapshots != (self.forecast.manifest,):
+        if self._fact is not None or snapshots != (self.forecast.manifest,):
             return
-        accessed = proposed = False
+        last_access = None
+        proposed = False
+        releases = {}
         for kind, tool, ident in events:
             if kind != "инструмент":
                 continue
             if tool in ("files.read", "files.search") and ident in self.forecast.targets:
-                accessed = True
-            if accessed and tool == "files.publish":
-                proposed = True
-        self._pending = Fact(accessed, proposed)
+                last_access = tool
+            if tool == "files.publish":
+                if last_access is not None:
+                    proposed = True
+                if isinstance(ident, Proposal):
+                    releases[ident] = Release(last_access)
+        self._releases = releases
+        self._pending = Fact(last_access is not None, proposed)
 
     def commit(self) -> None:
         # Один прогон даёт не более одного урока, независимо от опросов UI.
@@ -87,6 +112,24 @@ class Trial:
             self._fact = self._pending
             if self.forecast.targets:
                 self._history.append(self._fact.accessed)
+
+    def release(self, session: str, request: int, journal: str, stage: str) -> None:
+        key = Proposal(request, journal)
+        item = self._releases.get(key)
+        if session != self._session or self._fact is None or item is None:
+            return
+        if stage == "APPROVED":
+            self._releases[key] = replace(item, approved=True, stage=stage)
+        else:
+            # Часовой мог пропустить одобрение. Не восстанавливаем его задним числом.
+            outcome = stage if item.approved and stage in ("CHECKED", "CHANGED") else "UNKNOWN"
+            self._releases[key] = replace(item, stage=outcome)
+
+    def release_report(self, session: str, request: int, journal: str, published: bool) -> dict:
+        item = self._releases.get(Proposal(request, journal))
+        if session != self._session or self._fact is None or item is None:
+            return dict(after=None, stage="UNKNOWN")
+        return dict(after=item.after, stage=item.stage if item.approved == published else "UNKNOWN")
 
     def report(self) -> dict:
         f, fact = self.forecast, self._fact
@@ -132,4 +175,4 @@ class Watch:
         history = self._history.setdefault((cloud, custom, bool(drift)), deque(maxlen=WINDOW))
         forecast = Forecast(manifest, frozenset(targets), len(added), len(changed),
                             removed, len(history), predict(history) if targets else None)
-        return Trial(forecast, history)
+        return Trial(session, forecast, history)

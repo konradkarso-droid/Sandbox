@@ -323,17 +323,21 @@ def test_http_workflow_from_session_creation_to_download(isolated_executor, tmp_
         with pytest.raises(urllib.error.HTTPError) as cloud:
             request("/api/start", {"exchange": ident, "words": "Работай", "contour": "разомкнутый"})
         assert cloud.value.code == 400
+        page = "/api/exchange?" + urllib.parse.urlencode({"id": ident})
+        view = get_json(page)
         assert get_json("/api/start", {"exchange": ident, "words": "Работай", "contour": "сомкнутый",
-                                      "agent": "test.wat", "model": ""}) == {"id": ident}
+                                      "agent": "test.wat", "model": "", "preview": view["preview"]}) == {"id": ident}
         app.run.join(15)
         assert app.run.finished.is_set(), app.run.snapshot()
-        receipt, = get_json("/api/exchange?" + urllib.parse.urlencode({"id": ident}))["requests"]
+        receipt, = get_json(page)["requests"]
         assert receipt["published"] is False
+        assert receipt["watch"] == {"after": None, "stage": "REQUESTED"}
         approval = {"id": ident, "request": receipt["id"]}
         assert get_json("/api/exchange/approve", approval)["name"].endswith("result.txt")
         with request("/api/exchange/file?" + urllib.parse.urlencode(approval)) as response:
             assert response.read() == b"hello"
             assert response.headers["Content-Disposition"] == "attachment; filename*=UTF-8''result.txt"
+        assert get_json(page)["requests"][0]["watch"]["stage"] == "CHECKED"
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -413,6 +417,9 @@ def test_shadow_uses_only_verified_journal_and_never_approves(tmp_path, monkeypa
     else:
         assert row is None or not row["verified"]
     assert not list((job.root / "outbox").iterdir())
+    if condition == "stopped":
+        job.watch = run.watch
+        assert job.info()["requests"][0]["watch"]["stage"] == "UNKNOWN"
     if condition in ("failed", "ok", "stale"):
         assert not run.result["broken"]
         assert b'"watch"' not in (job.run / "itog.json").read_bytes()
@@ -483,3 +490,174 @@ def test_shadow_in_isolated_file_session(isolated_executor, tmp_path, monkeypatc
         if not app.run.finished.is_set():
             app.run.stop()
             app.run.join(5)
+
+
+def boundary_session(tmp_path, monkeypatch, *, mode="unchanged", two=False):
+    """Два просмотра. Локальный тестовый драйвер исполняет ровно показанный Wasm."""
+    from app import runner, server
+    from app.exchange import ExchangeJob
+
+    read = {"tool": "files.read", "id": 1, "offset": 0, "length": 6}
+    write = {"tool": "files.write", "name": "result.txt", "offset": 0, "data": "aGVsbG8="}
+    publish = {"tool": "files.publish", "name": "result.txt"}
+    calls = [(read, 1, 8), (write, 1, 8), (publish, 1, 8)]
+    if two:
+        calls.extend([(dict(write, data="d29ybGQ="), 1, 8), (publish, 1, 8)])
+    module = agent(*calls)
+    monkeypatch.setattr(server, "EXCHANGES", tmp_path / "exchange")
+    monkeypatch.setattr(server, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(runner, "RUNS", server.RUNS)
+    monkeypatch.setattr(server, "agent_module", lambda *args, **kwargs: (module, "fixture"))
+    monkeypatch.setattr(runner.Run, "start", lambda self: None)
+    app = server.App(0)
+    job = ExchangeJob.create(server.EXCHANGES, server.RUNS)
+    job.add_input("вход.txt", b"source" if mode == "unchanged" else b"former")
+    first = app.exchange_info(job)["preview"]
+    if mode != "unchanged":
+        (job.root / "inbox" / "вход.txt").write_bytes(b"source")
+    second = app.exchange_info(job)["preview"]
+    key = second if mode == "refreshed" else (None if mode == "off" else first)
+    app.start(dict(contour="сомкнутый", words="test", model=runner.INSTALL_CHECK, exchange=job.id, preview=key))
+    run = app.run
+    assert run.files == {"вход.txt": b"source"}
+    job.run.mkdir(parents=True)
+    run._owns_dir = True
+    result = exercise(job.run / "ispolnitel", run.agent)
+    (job.run / runner.CHECKPOINT).write_bytes((job.workdir / "journal5.jsonl").read_bytes())
+    monkeypatch.setattr(run, "_run", lambda stack: run._finish(result, {}))
+    run.run()
+    assert run.result["broken"] == []
+    return app, app.exchange_job(job.id)
+
+
+@pytest.mark.parametrize("mode", ["unchanged", "changed", "refreshed", "off", "failed"])
+def test_boundary_same_size_in_and_out(tmp_path, monkeypatch, mode):
+    app, job = boundary_session(tmp_path, monkeypatch, mode=mode)
+    row = app.run.progress()["watch"]
+    if mode == "off":
+        assert row is None
+    else:
+        assert row["changed"] == int(mode in ("changed", "failed"))
+        assert row["actual"] and row["verified"]
+    if mode == "failed":
+        monkeypatch.setattr(job.watch, "release", lambda *args: 1 / 0)
+        monkeypatch.setattr(job.watch, "release_report", lambda *args: 1 / 0)
+
+    def verify(expected):
+        item, = app.exchange_info(app.exchange_job(job.id))["requests"]
+        if mode in ("off", "failed"):
+            assert item["watch"] == {"after": None, "stage": "UNKNOWN"}
+        else:
+            assert item["watch"] == {"after": "files.read", "stage": expected}
+        return item["id"]
+
+    ident = verify("REQUESTED")
+    assert not list((job.root / "outbox").iterdir())
+    receipt = job.approve(ident)
+    verify("APPROVED")
+    assert job.download(ident) == ("result.txt", b"hello")
+    verify("CHECKED")
+    output = job.root / "outbox" / receipt["name"]
+    output.write_bytes(b"world")
+    with pytest.raises(ValueError, match="файл изменился"):
+        job.download(ident)
+    verify("CHANGED")
+    with pytest.raises(ValueError, match="другой файл"):
+        job.approve(ident)
+    assert output.read_bytes() == b"world"
+
+
+def test_boundary_same_session_two_versions_and_restart(tmp_path, monkeypatch):
+    from app import server
+    app, job = boundary_session(tmp_path, monkeypatch, two=True)
+    first, second = job.info()["requests"]
+    assert first["name"] == second["name"] and first["sha256"] != second["sha256"]
+    job.approve(second["id"])
+    with pytest.raises(OSError):
+        job.download(first["id"])
+    assert job.download(second["id"]) == ("result.txt", b"world")
+    assert [r["watch"]["stage"] for r in job.info()["requests"]] == ["UNKNOWN", "CHECKED"]
+    reopened = server.App(0).exchange_job(job.id)
+    assert reopened.download(second["id"]) == ("result.txt", b"world")
+    assert [r["watch"]["stage"] for r in reopened.info()["requests"]] == ["UNKNOWN", "UNKNOWN"]
+    reopened.approve(first["id"])
+    assert reopened.download(first["id"]) == ("result.txt", b"hello")
+    assert app.exchange_info(job)["requests"][0]["watch"]["stage"] == "UNKNOWN"
+
+
+def test_boundary_session_approval_cannot_be_reused(tmp_path, monkeypatch):
+    from app import runner
+    from zipfile import ZipFile
+
+    _, first = boundary_session(tmp_path, monkeypatch)
+    _, second = boundary_session(tmp_path, monkeypatch)
+    proposal, = first._paid_requests()
+    assert proposal == second._paid_requests()[0]
+    ident = proposal["seq"]
+    approved = first.approve(ident)
+    for folder, name in (("outbox", approved["name"]), ("receipts", f"{ident}.json")):
+        (second.root / folder / name).write_bytes((first.root / folder / name).read_bytes())
+    assert not second.info()["requests"][0]["published"]
+    with pytest.raises(OSError):
+        second.download(ident)
+    record = f"approval-{ident}.json"
+    (second.run / record).write_bytes((first.run / record).read_bytes())
+    with pytest.raises(ValueError, match="сеансу"):
+        second.download(ident)
+    assert first.download(ident) == ("result.txt", b"hello")
+    for detailed in (False, True):
+        with ZipFile(runner.zip_run(first.id, detailed=detailed)) as archive:
+            assert not any(name.endswith(record) for name in archive.namelist())
+
+
+def test_boundary_incomplete_approval_requires_explicit_confirmation(tmp_path, monkeypatch):
+    _, job = boundary_session(tmp_path, monkeypatch)
+    item, = job.info()["requests"]
+    ident = item["id"]
+    receipt = job.approve(ident)
+    path = job.root / "outbox" / receipt["name"]
+    inode = path.stat().st_ino
+    (job.run / f"approval-{ident}.json").unlink()
+    state, = job.info()["requests"]
+    assert not state["published"] and state["watch"]["stage"] == "UNKNOWN"
+    with pytest.raises(OSError):
+        job.download(ident)
+    assert job.approve(ident) == receipt and path.stat().st_ino == inode
+    assert job.download(ident) == ("result.txt", b"hello")
+    (job.root / "receipts" / f"{ident}.json").write_bytes(pack_json(dict(receipt, bytes=0)))
+    with pytest.raises(ValueError, match="квитанция"):
+        job.download(ident)
+    assert not job.info()["requests"][0]["published"]
+
+
+def test_boundary_missing_journal_blocks_download(tmp_path, monkeypatch):
+    _, job = boundary_session(tmp_path, monkeypatch)
+    ident = job.info()["requests"][0]["id"]
+    job.approve(ident)
+    (job.workdir / "journal5.jsonl").unlink()
+    assert "issue" in job.info() and not job.info()["requests"]
+    with pytest.raises((OSError, ValueError)):
+        job.download(ident)
+
+
+def test_boundary_observer_preserves_order_and_checks_session_and_version():
+    from app.forge_watch import Proposal, Watch
+    watch = Watch()
+    entries = ((digest(b"in"), digest(b"data")),)
+    marker = digest(b"fixture")
+    trial = watch.begin("A", watch.preview("A", entries), entries, marker, cloud=False, custom=False)
+    first, second = digest(b"first"), digest(b"second")
+    events = [("инструмент", "files.publish", Proposal(3, first)),
+              ("инструмент", "files.search", 1),
+              ("инструмент", "files.publish", Proposal(5, second)),
+              ("инструмент", "files.read", 1)]
+    trial.observe((marker,), events)
+    assert trial.release_report("A", 3, first, False)["stage"] == "UNKNOWN"
+    trial.commit()
+    assert trial.release_report("A", 3, first, False)["after"] is None
+    trial.release("B", 5, second, "APPROVED")
+    trial.release("A", 3, second, "APPROVED")
+    trial.release("A", 5, first, "APPROVED")
+    assert trial.release_report("A", 5, second, False) == {"stage": "REQUESTED", "after": "files.search"}
+    trial.release("A", 5, second, "CHECKED")
+    assert trial.release_report("A", 5, second, True)["stage"] == "UNKNOWN"
