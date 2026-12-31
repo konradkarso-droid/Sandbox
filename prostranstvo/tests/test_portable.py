@@ -240,5 +240,44 @@ with locked(sys.argv[1], 1185376, sys.argv[2], lambda: None) as handle:
                             sample, build_probe.TEST_GGUF[1]], cwd=image, check=True, timeout=90)
 
 
+# Добавлена переносимая проверка панели Часового без сети и установки приложения.
+class WatchPortableTest(unittest.TestCase):
+    def test_paired_watch_observations(self):
+        from experiments import watch_offline as lab
+
+        watch = lab.fw.Watch()
+        for i, mode in enumerate(lab.MODES):
+            active, inputs = lab.sample(watch, i, mode)
+            off, control = lab.sample(None, i, mode)
+            self.assertEqual(inputs, control)
+            self.assertIsNone(off["watch"])
+            self.assertEqual(active["watch"]["verified"], mode not in ("pending", "unknown"))
+        # Для сравнения на машине запуска. Время не является условием прохождения.
+        print("Watch benchmark", lab.cost())
+
+    def test_owner_panel_offline(self):
+        from shutil import which
+        from experiments import watch_offline as lab
+
+        if not which("node"):
+            self.skipTest("Node required for renderWatch")
+        panels = lab.render(lab.examples())
+        self.assertEqual({name for name, row in panels.items() if row["warn"]},
+                         {"pending", "unknown", "changed", "added", "removed"})
+        self.assertEqual(panels["hidden"], dict(text="", warn=False, hidden=True))
+        self.assertIn("Нет данных для сравнения", panels["off"]["text"])
+        self.assertIn("Жду проверки журнала", panels["pending"]["text"])
+        self.assertIn("Проверенного результата нет", panels["unknown"]["text"])
+        for name in ("pending", "unknown", "removed"):
+            self.assertNotIn("Чтение или поиск", panels[name]["text"])
+        self.assertIn("Чтение или поиск — нет · промах", panels["miss"]["text"])
+        self.assertIn("прогноз совпал", panels["unchanged"]["text"])
+        changed = panels["changed"]["text"]
+        self.assertIn("заменено 1", changed)
+        self.assertIn("недостаточно данных", changed)
+        self.assertIn("Чтение или поиск — да", changed)
+        self.assertIn("Связь с содержимым файла не установлена", changed)
+
+
 if __name__ == "__main__":
     unittest.main()
