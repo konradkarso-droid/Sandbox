@@ -43,6 +43,34 @@ class PortableTest(unittest.TestCase):
                     patch("portable.broker.linux", return_value=(0, out)), self.assertRaises(RuntimeError):
                 broker.execute(raw)
 
+    def test_stock_order_and_refusal(self):
+        raw = b'["STOCK1",9,[-11,8,-17,-1,7]]'
+        self.assertEqual(chain.apply(chain.decode(raw)), [-1, 17, 0, -1, 7])
+        self.assertEqual(chain.apply(chain.decode(b'["STOCK1",9,[8,-11]]')), [17, 6])
+        with self.assertRaises(ValueError):
+            chain.apply(chain.decode(b'["STOCK1",2147483647,[1]]'))
+        with patch.object(sys, "platform", "linux"), patch("portable.broker.linux",
+                return_value=(0, b'["STOCK1",[-1,17,0,-1,7]]')) as launch, \
+                patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw))), \
+                patch.object(sys, "stdout", io.StringIO()) as output:
+            self.assertEqual(broker.main(["--run"]), 0)
+            self.assertEqual(output.getvalue(), "STOCK1 -1 17 0 -1 7\n")
+            launch.assert_called_once_with(raw)
+
+    def test_stock_invalid_order_or_reply(self):
+        import json
+        with patch.object(sys, "platform", "linux"), patch("portable.broker.linux") as launch:
+            for initial, moves in [(-1, [1]), (True, [1]), (2**31, [1]), (0, []), (0, [1]*17),
+                                   (0, [0]), (0, [False]), (0, ["x"]), (0, [-2**31]), (0, [2**31])]:
+                with self.assertRaises(ValueError):
+                    broker.execute(json.dumps(["STOCK1", initial, moves]).encode())
+            launch.assert_not_called()
+            for reply in (b'["CALC1",[1]]', b'["STOCK1",[]]', b'["STOCK1",[1,1]]',
+                          b'["STOCK1",[true]]', b'["STOCK1",[-2]]', b'["STOCK1",[2147483648]]'):
+                launch.return_value = (0, reply)
+                with self.assertRaises(RuntimeError):
+                    broker.execute(b'["STOCK1",0,[1]]')
+
     def test_examples(self):
         for raw, expected in ((ORDER, 26),
                               (b'["INT1",7,[["SUBTRACT",10],["CLAMP",-1,3]]]', -1),
