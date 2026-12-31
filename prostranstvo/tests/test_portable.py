@@ -71,6 +71,40 @@ class PortableTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     broker.execute(b'["STOCK1",0,[1]]')
 
+    def test_repeat_formula_uses_original_inputs(self):
+        for raw, expected in (
+                (b'["CALC2","aa*b*c+",[[4,3,7],[-4,3,7],[0,2,7]]]', [55, 55, 7]),
+                (b'["CALC2","aa*b*c+d-",[[4,3,7,5],[-3,2,6,9]]]', [50, 15]),
+                (b'["CALC2","ab-cd+a-*",[[2,5,4,8]]]', [-30]),
+                (b'["CALC2","ab*c*d*a-",[[100,100,100,-100]]]', [-100000100])):
+            self.assertEqual(chain.apply(chain.decode(raw)), expected)
+        raw = b'["CALC2","aa*b*c+",[[4,3,7]]]'
+        with patch.object(sys, "platform", "linux"), patch("portable.broker.linux",
+                return_value=(0, b'["CALC2",[55]]')) as launch:
+            self.assertEqual(broker.execute(raw), [55])
+            launch.assert_called_once_with(raw)
+            for bad in (b'["CALC1",[55]]', b'["CALC2",[]]', b'["CALC2",[true]]',
+                        b'["CALC2",[2147483648]]', b'["CALC2",[100000001]]'):
+                launch.return_value = (0, bad)
+                with self.assertRaises(RuntimeError):
+                    broker.execute(raw)
+
+    def test_repeat_bad_shapes_and_overflow_stop_before_launch(self):
+        import json
+        with patch.object(sys, "platform", "linux"), patch("portable.broker.linux") as launch:
+            for expr in ("aa*b*c*d*", "ab+c+", "ab+c+d+", "aa*a*b+", "aa*b*b+c+", "a+b*c*a",
+                         "aa*b*c/", "aa*b*d+", "aab*c++-", "aa*b*c+e-", "Aab*c++", None):
+                with self.subTest(expr=expr), self.assertRaises(ValueError):
+                    row = [1] * (4 if expr and len(expr) == 9 else 3)
+                    broker.execute(json.dumps(["CALC2", expr, [row]]).encode())
+            for rows in ([], [[1,2,3,4]], [[1,2,True]], [[0,-101,1]], [[1,2,3]] * 2,
+                         [[i,0,1] for i in range(17)]):
+                with self.assertRaises(ValueError):
+                    broker.execute(json.dumps(["CALC2", "aa*b*c+", rows]).encode())
+            with self.assertRaises(ValueError):
+                broker.execute(b'["CALC1","aa*b*c+",[[4,3,7,4]]]')
+            launch.assert_not_called()
+
     def test_examples(self):
         for raw, expected in ((ORDER, 26),
                               (b'["INT1",7,[["SUBTRACT",10],["CLAMP",-1,3]]]', -1),

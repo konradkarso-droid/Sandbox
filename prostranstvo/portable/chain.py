@@ -17,8 +17,8 @@ def decode(raw):
                 or not all(integer(x) and 0 < abs(x) <= 2147483647 for x in moves)):
             raise ValueError("stock")
         return data
-    if type(data) is list and len(data) == 3 and data[0] == "CALC1":
-        validate_calculator(data[1], data[2])
+    if type(data) is list and len(data) == 3 and data[0] in ("CALC1", "CALC2"):
+        validate_calculator(data[1], data[2], repeat=data[0] == "CALC2")
         return data
     if (type(data) is not list or len(data) != 3 or data[0] != "INT1"
             or not integer(data[1]) or type(data[2]) is not list or not 1 <= len(data[2]) <= 4):
@@ -33,22 +33,33 @@ def decode(raw):
     return data
 
 
-def validate_calculator(formula, rows):
-    """Postfix tree from program_build.rules. Each variable occurs exactly once."""
-    if type(formula) is not str or len(formula) not in (5, 7):
+def validate_calculator(formula, rows, *, repeat=False):
+    """Фиксированное дерево. CALC2 допускает ровно один второй вход той же величины."""
+    if type(formula) is not str or len(formula) not in ((7, 9) if repeat else (5, 7)):
         raise ValueError("formula")
-    size = (len(formula) + 1) // 2
-    remaining = set("abcd"[:size])
-    depth = 0
+    size = (len(formula) + 1) // 2 - int(repeat)
+    letters = "abcd"[:size]
+    remaining = set(letters)
+    bounds = []
     for symbol in formula:
-        if symbol in remaining:
-            depth += 1
-            remaining.remove(symbol)
-        elif symbol in "+-*" and depth >= 2:
-            depth -= 1
+        if symbol in letters:
+            if symbol in remaining:
+                remaining.remove(symbol)
+            elif repeat:
+                repeat = False
+            else:
+                raise ValueError("repeated input")
+            bounds.append(100)
+        elif symbol in "+-*" and len(bounds) >= 2:
+            right, left = bounds.pop(), bounds.pop()
+            # Проверяем каждую ветвь на всём диапазоне до запуска.
+            limit = left * right if symbol == "*" else left + right
+            if not integer(limit):
+                raise ValueError("overflow")
+            bounds.append(limit)
         else:
             raise ValueError("symbol")
-    if depth != 1 or remaining:
+    if len(bounds) != 1 or remaining or repeat:
         raise ValueError("tree")
     if type(rows) is not list or not 1 <= len(rows) <= 16:
         raise ValueError("rows")
@@ -93,7 +104,7 @@ def apply(order):
                     raise ValueError("stock overflow")
                 values.append(balance)
         return values
-    if order[0] == "CALC1":
+    if order[0] in ("CALC1", "CALC2"):
         return [calculate(order[1], row) for row in order[2]]
     _, x, steps = order
     for op, n, *high in steps:
