@@ -1,4 +1,4 @@
-# Изменено для теневого наблюдения Кузницы при файловом обмене.
+# Изменено для разделения прогнозов и выбора прогона при обработке запроса обмена.
 """Экран песочницы: местный HTTP-сервер и одна страница (app/ui/index.html).
 
 Устройство — docs/pesochnitsa_specifikatsiya.md, §6. Сервер — недоверенный
@@ -74,6 +74,7 @@ class App:
                 raise ValueError("configure both PROSTRANSTVO_GGUF_CATALOG and PROSTRANSTVO_GGUF_CATALOG_KEY")
             self.catalog = weights.load_catalog(Path(catalog), Path(catalog_key))
         self.watch = forge_watch.Watch()
+        self._watch_salt = secrets.token_bytes(16)
         self.run: Run | None = None
         self.agent: tuple[bytes, str] | None = None     # встроенный агент, правила по-русски
         self.agent_en: bytes | None = None             # он же, правила по-английски
@@ -179,8 +180,11 @@ class App:
         trial = run.watch if run and run.stamp == session and run.finished.is_set() else None
         return ExchangeJob(EXCHANGES, RUNS, session, watch=trial)
 
-    def exchange_info(self, job: ExchangeJob) -> dict:
+    def exchange_info(self, job: ExchangeJob | str) -> dict:
+        session = job if isinstance(job, str) else job.id
         with self.lock:
+            # Пока запрос ждал, прогон мог завершиться или смениться.
+            job = self.exchange_job(session)
             info = job.info()
             if "inputs" in info:
                 try:
@@ -189,6 +193,18 @@ class App:
                     # Нет точки сравнения. Обмен не зависит от работы часового.
                     pass
             return info
+
+    def _watch_scope(self, settings, module, consent) -> bytes:
+        # Метка живёт только в памяти этого экрана. Часовому не нужны
+        # задание, ключ провайдера, путь к модели или байты агента.
+        agent = module if isinstance(module, bytes) else module.encode()
+        if consent is not None:
+            recipient = (consent.provider, consent.model)
+        else:
+            reference = settings.model_integrity
+            recipient = reference.sha256 if reference else None
+        context = (settings.words, settings.seed, settings.agent_lang, digest(agent), recipient)
+        return hmac.digest(self._watch_salt, pack_json(context), "sha256")
 
     # ---- прогон
     def start(self, body: dict) -> dict:
@@ -235,13 +251,14 @@ class App:
             else:
                 module = self.agent_en if s.agent_lang == "en" else self.agent[0]
             self.run = Run(s, module, files=files, consent=consent)
-            if files is not None:
+            if files is not None and isinstance(body.get("preview"), str):
                 # После штатной проверки согласия и до передачи копий исполнителю.
                 try:
                     manifest = input_manifest(files)
                     self.run.watch = self.watch.begin(
                         s.exchange, body.get("preview"), forge_watch.versions(manifest), digest(pack_json(manifest)),
-                        cloud=consent is not None, custom=s.agent != "встроенный")
+                        cloud=consent is not None, custom=s.agent != "встроенный",
+                        scope=self._watch_scope(s, module, consent))
                 except Exception:
                     self.run.watch = None
             self.run.start()
@@ -370,11 +387,12 @@ def make_handler(app: App):
                 self._json(app.downloads)
             elif u.path in ("/api/exchange", "/api/exchange/file"):
                 try:
-                    job = app.exchange_job((q.get("id") or [""])[0])
+                    session = (q.get("id") or [""])[0]
                     if u.path == "/api/exchange":
-                        self._json(app.exchange_info(job))
+                        self._json(app.exchange_info(session))
                     else:
                         with app.lock:
+                            job = app.exchange_job(session)
                             name, data = job.download(int((q.get("request") or [""])[0]))
                         filename = urllib.parse.quote(name, safe="")
                         self._send(200, data, "application/octet-stream",

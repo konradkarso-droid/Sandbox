@@ -250,7 +250,7 @@ with locked(sys.argv[1], 1185376, sys.argv[2], lambda: None) as handle:
                             sample, build_probe.TEST_GGUF[1]], cwd=image, check=True, timeout=90)
 
 
-# Переносимая проверка Часового дополнена привязкой к попытке выдачи.
+# Переносимая проверка Часового дополнена разделением истории задач.
 class WatchPortableTest(unittest.TestCase):
     def test_missed_release_is_local_to_one_verified_request(self):
         from app.forge_watch import Proposal, Watch
@@ -315,6 +315,42 @@ class WatchPortableTest(unittest.TestCase):
             trial.unverified_download("A", 1)
         self.assertEqual(stage(first), "UNKNOWN")
         self.assertEqual(stage(other), "CHECKED")
+
+    def test_only_verified_observations_replace_forecast_history(self):
+        from app.forge_watch import HISTORIES, WINDOW, Watch
+
+        watch = Watch()
+        entries = (("source", "version"),)
+
+        def trial(key, *, custom=False, cloud=True):
+            session = str(key)
+            return watch.begin(session, watch.preview(session, entries), entries, "manifest",
+                               cloud=cloud, custom=custom, scope=bytes([key]) * 32)
+
+        def finish(key):
+            row = trial(key)
+            row.observe(("manifest",), [("инструмент", "files.read", 1)])
+            row.commit()
+            row.commit()
+
+        for _ in range(WINDOW + 2):
+            finish(0)
+        self.assertEqual(trial(0).forecast.samples, WINDOW)
+        self.assertIs(trial(0).forecast.expected, True)
+        for unseen in (trial(1), trial(0, custom=True), trial(0, cloud=False)):
+            self.assertEqual(unseen.forecast.samples, 0)
+            self.assertIsNone(unseen.forecast.expected)
+        for key in range(1, HISTORIES):
+            finish(key)
+        for key in range(HISTORIES, 2 * HISTORIES):
+            bad = trial(key)
+            bad.observe(("wrong",), [])
+            bad.commit()
+        self.assertEqual(trial(0).forecast.samples, WINDOW)
+        finish(0)
+        finish(HISTORIES)
+        self.assertEqual(trial(1).forecast.samples, 0)
+        self.assertEqual(trial(0).forecast.samples, WINDOW)
 
     def test_paired_watch_observations(self):
         from experiments import watch_offline as lab

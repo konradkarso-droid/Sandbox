@@ -1,4 +1,4 @@
-# Изменено для привязки наблюдения к попытке одобрения или скачивания.
+# Изменено для разделения истории проверенных наблюдений по задачам и адресатам.
 """Теневой часовой Кузницы. Наблюдение за входом, оплаченными обращениями и выдачей.
 
 Зеркало повторяет четыре исхода RepairMirror.Check. Память ограничена
@@ -10,12 +10,14 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, replace
 import secrets
-from typing import Iterable
+from typing import Callable, Iterable
 
 from env.exchange import digest
 
 PREVIEWS = 32
 WINDOW = 12
+HISTORIES = 8  # Прежний максимум сочетаний трёх двоичных признаков.
+HistoryKey = tuple[bool, bool, bool, bytes | None]
 Versions = tuple[tuple[str, str], ...]
 
 
@@ -88,12 +90,12 @@ class Fact:
 
 
 class Trial:
-    def __init__(self, session: str, forecast: Forecast, history: deque[bool]):
+    def __init__(self, session: str, forecast: Forecast, remember: Callable[[bool], None]):
         self._session = session
         self._releases: dict[Proposal, Release] = {}
         self._recording: _Recording | None = None
         self.forecast = forecast
-        self._history = history
+        self._remember = remember
         self._pending: Fact | None = None
         self._fact: Fact | None = None
 
@@ -122,7 +124,7 @@ class Trial:
         if self._fact is None and self._pending is not None:
             self._fact = self._pending
             if self.forecast.targets:
-                self._history.append(self._fact.accessed)
+                self._remember(self._fact.accessed)
 
     def _release_for(self, session: str, key: Proposal) -> Release | None:
         if session != self._session or self._fact is None:
@@ -198,7 +200,17 @@ class Watch:
 
     def __init__(self):
         self._previews: dict[str, tuple[str, Versions]] = {}
-        self._history: dict[tuple[bool, bool, bool], deque[bool]] = {}
+        self._history: dict[HistoryKey, deque[bool]] = {}
+
+    def _remember(self, key: HistoryKey, accessed: bool) -> None:
+        # Только новый проверенный факт может вытеснить старую историю.
+        history = self._history.pop(key, None)
+        if history is None:
+            if len(self._history) >= HISTORIES:
+                del self._history[next(iter(self._history))]
+            history = deque(maxlen=WINDOW)
+        history.append(accessed)
+        self._history[key] = history
 
     def preview(self, session: str, entries: Versions) -> str:
         # Две вкладки могут видеть разные версии одного и того же входа.
@@ -209,7 +221,7 @@ class Watch:
         return key
 
     def begin(self, session: str, key: object, current: Versions, manifest: str, *,
-              cloud: bool, custom: bool) -> Trial | None:
+              cloud: bool, custom: bool, scope: bytes | None = None) -> Trial | None:
         reference = self._previews.get(key) if isinstance(key, str) else None
         if reference is None or reference[0] != session:
             return None
@@ -226,7 +238,8 @@ class Watch:
         # При изменении следим только за новыми версиями. Без изменений
         # отдельно измеряем фон обращений ко всему входу.
         targets = drift if drift or removed else set(range(1, len(current) + 1))
-        history = self._history.setdefault((cloud, custom, bool(drift)), deque(maxlen=WINDOW))
+        history_key = cloud, custom, bool(drift), scope
+        history = self._history.get(history_key, ())
         forecast = Forecast(manifest, frozenset(targets), len(added), len(changed),
                             removed, len(history), predict(history) if targets else None)
-        return Trial(session, forecast, history)
+        return Trial(session, forecast, lambda accessed: self._remember(history_key, accessed))
