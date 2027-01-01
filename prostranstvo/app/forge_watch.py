@@ -137,8 +137,8 @@ class Trial:
         if item is None:
             return
         pending = _Recording(key, stage)
-        self._recording = pending
         self._releases[key] = item.missed(stage)
+        self._recording = pending
         try:
             self.release(session, request, journal, stage)
             if pending.result is not None:
@@ -165,10 +165,11 @@ class Trial:
     def unverified_download(self, session: str, request: int) -> None:
         # При недоступном журнале нет подтверждённого отпечатка. По номеру
         # в том же сеансе можно лишь снять прежнюю сверку, не подтвердить новую.
-        if type(request) is int:
-            for key in self._releases:
-                if key.request == request:
-                    self.missed_release(session, request, key.journal, "UNKNOWN")
+        if type(request) is not int or session != self._session or self._fact is None:
+            return
+        for key, item in self._releases.items():
+            if key.request == request:
+                self._releases[key] = item.missed("UNKNOWN")
 
     def missed_release(self, session: str, request: int, journal: str, stage: str) -> None:
         # Не повторяем сбойную запись. Пропуск скачивания не отменяет уже
