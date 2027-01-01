@@ -121,6 +121,34 @@ def series(*, held_out=True):
     return totals
 
 
+def commit_cost():
+    """Отдельно окончание Run.run при уже подготовленных исходе и наблюдении."""
+    totals = {}
+    settings = runner.Settings("сомкнутый", agent="fixture.wat", exchange="1" * 32)
+    entries = fw.versions(input_manifest({"file": b"data"}))
+    for mode in ("off", "on"):
+        watch = fw.Watch() if mode == "on" else None
+        times = []
+        for i in range(32 + 2048):
+            run = runner.Run(settings, b"", files={"file": b"data"})
+            run._run = lambda stack: None
+            run.state = "готово"
+            run.result = {"contours": {1: {"outcome": [DONE if i % 2 else TRAP]}}}
+            if watch is not None:
+                token = watch.preview(run.stamp, entries)
+                run.watch = watch.begin(run.stamp, token, entries, "fixture", cloud=False, custom=True)
+                run.watch.observe(("fixture",), [("инструмент", "files.read", 1)])
+            # У прогона нет каталога, _save ничего не пишет.
+            start = perf_counter_ns()
+            run.run()
+            times.append(perf_counter_ns() - start)
+            if watch is not None and not run.watch.report()["verified"]:
+                raise AssertionError("наблюдение не зарегистрировано")
+        times = sorted(times[32:])
+        totals[mode] = dict(median_us=median(times) / 1000, p95_us=times[1945] / 1000)
+    return totals
+
+
 def cost():
     totals = {}
     for mode in ("off", "on"):
@@ -142,7 +170,7 @@ def cost():
                 if run.state != "готово" or (watch is not None and not run.watch.report()["verified"]):
                     raise AssertionError("не удалось завершить опыт")
         totals[mode] = dict(median_us=median(times) / 1000, p95_us=sorted(times)[121] / 1000, peak=max(peaks))
-    return totals
+    return dict(finish=totals, commit=commit_cost())
 
 
 if __name__ == "__main__":
