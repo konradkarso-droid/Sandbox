@@ -63,17 +63,17 @@ def score(counts, past, targets, reads, result):
 def series(*, held_out=True):
     totals = {}
 
-    def replay(group, mode, steps):
-        counts = totals.setdefault(group, Counter())
+    def replay(group, mode, steps, names=FILES):
+        counts = totals.setdefault(group, Counter(match=0, miss=0, abstain=0))
         watch, past = fw.Watch(), {}
         for i, (targets, reads) in enumerate(steps):
-            preview, current = inputs(mode, targets, FILES if mode == "changed" else targets)
+            preview, current = inputs(mode, targets, names or targets)
             result = step(watch, str(i), preview, current, reads)
             score(counts, past, targets, reads, result)
 
     a, b = FILES[:1], FILES[1:2]
     replay("switch", "changed", [(a, a)] * 12 + [(a, b)] * 12)
-    replay("unique", "selected", [((str(i),), (str(i),)) for i in range(24)])
+    replay("unique", "selected", [((str(i),), (str(i),)) for i in range(24)], names=None)
     for mode in MODES:
         for reads in (a, b):
             replay(mode, mode, [(a, reads)] * 4 + [(b, reads)] * 4 + [(a, reads)] * 2)
@@ -129,7 +129,7 @@ def paired():
         run.finished.set()
         return (run.files, run.consent), result
 
-    counts = Counter()
+    counts = Counter(match=0, miss=0, abstain=0)
     a, b = FILES[:1], FILES[1:2]
     with tempfile.TemporaryDirectory() as work, local_app(Path(work)) as (app, _):
         for mode in MODES:
