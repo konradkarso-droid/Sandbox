@@ -352,6 +352,33 @@ class WatchPortableTest(unittest.TestCase):
         self.assertEqual(trial(1).forecast.samples, 0)
         self.assertEqual(trial(0).forecast.samples, WINDOW)
 
+    def test_interrupted_contour_keeps_verified_request_but_never_trains(self):
+        from app.forge_watch import HISTORIES, Proposal, Watch
+
+        watch = Watch()
+
+        def begin(index):
+            name = str(index)
+            entries = ((name, "version"),)
+            return watch.begin(name, watch.preview(name, entries), entries, "manifest", cloud=False, custom=True)
+
+        for index in [0, 0, *range(HISTORIES)]:
+            trial = begin(index)
+            trial.observe(("manifest",), [("инструмент", "files.read", 1)])
+            trial.commit()
+        for index in range(HISTORIES, 2 * HISTORIES):
+            trial = begin(index)
+            trial.observe(("manifest",), [("инструмент", "files.search", 1),
+                                          ("инструмент", "files.publish", Proposal(3, "record"))])
+            trial.commit(completed=False)
+            trial.commit()
+            self.assertTrue(trial.report()["actual"])
+            self.assertEqual(trial.release_report(str(index), 3, "record", False),
+                             {"after": "files.search", "stage": "REQUESTED"})
+            self.assertEqual(begin(index).forecast.samples, 0)
+        self.assertEqual(begin(0).forecast.samples, 3)
+        self.assertIs(begin(0).forecast.expected, True)
+
     def test_forecast_follows_target_sets_in_mixed_streams(self):
         from experiments.watch_targets import series
 

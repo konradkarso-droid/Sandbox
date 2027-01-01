@@ -723,7 +723,7 @@ def test_boundary_observer_preserves_order_and_checks_session_and_version():
     assert trial.release_report("A", 5, second, True)["stage"] == "UNKNOWN"
 
 
-@pytest.mark.parametrize("condition", ["ok", "before", "after", "neighbor"])
+@pytest.mark.parametrize("condition", ["ok", "before", "after", "neighbor", "budget", "no_main"])
 def test_shadow_learns_only_from_completed_file_contour(tmp_path, monkeypatch, condition):
     from app import forge_watch as fw, runner
     from app.exchange import ExchangeJob
@@ -736,13 +736,19 @@ def test_shadow_learns_only_from_completed_file_contour(tmp_path, monkeypatch, c
                    after_calls="unreachable" if condition == "after" else "")
     if condition == "before":
         source = agent(after_calls="unreachable")
-    second = agent(after_calls="unreachable") if condition == "neighbor" else IDLE
+    if condition == "budget":
+        source = agent(*[(read, -3, 8)] * 4)
+    if condition == "no_main":
+        source = "(module)"
+    second = source if condition == "neighbor" else IDLE
 
     def session(enabled):
         job = ExchangeJob.create(tmp_path / "jobs", tmp_path / "runs")
         job.run.mkdir(parents=True)
         files = {"вход.txt": b"source"}
-        settings = runner.Settings("сомкнутый", agent="test.wat", exchange=job.id)
+        settings = runner.Settings("сомкнутый", agent="test.wat", exchange=job.id,
+                                   second="такой же" if condition == "neighbor" else "молчит",
+                                   budget=1 if condition == "budget" else 40)
         run = runner.Run(settings, source, job.run.parent, files=files)
         run._owns_dir = True
         watch = fw.Watch()
@@ -754,20 +760,24 @@ def test_shadow_learns_only_from_completed_file_contour(tmp_path, monkeypatch, c
 
         if enabled:
             run.watch = begin()
-        result = exercise(job.run / "ispolnitel", source, second=second)
+        result = exercise(job.run / "ispolnitel", source, second=second, budget=settings.budget)
         (job.run / runner.CHECKPOINT).write_bytes((job.workdir / "journal5.jsonl").read_bytes())
         monkeypatch.setattr(run, "_run", lambda stack: run._finish(result, {}))
         run.run()
         assert run.state == "готово" and not run.result["broken"]
         completed = condition in ("ok", "neighbor")
-        assert result["runs"][0][1][0] == ("завершён" if completed else "ловушка")
+        outcome = "завершён" if completed else "ловушка"
+        assert result["runs"][0][1][0] == ("нет main" if condition == "no_main" else outcome)
+        if condition == "budget":
+            assert result["runs"][0][1][1] == "бюджет исчерпан"
         assert result["runs"][1][1][0] == ("ловушка" if condition == "neighbor" else "завершён")
         job.watch = run.watch
+        accessed = condition in ("ok", "neighbor", "after")
         if enabled:
             report = run.progress()["watch"]
-            assert report["verified"] and report["actual"] is (condition != "before")
+            assert report["verified"] and report["actual"] is accessed
         answer = None
-        if condition == "before":
+        if not accessed:
             assert not job.info()["requests"]
         else:
             request, = job.info()["requests"]
