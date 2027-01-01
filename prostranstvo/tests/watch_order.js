@@ -14,8 +14,29 @@ module.exports = async function checkOrder({context, get, run, session, show}) {
   const active = run("() => exchangeJob?.id");
   const message = get("exchangeStatus");
   const click = name => get("btnExchange" + name).onclick();
-  const open = run("openExchange");
-  const text = {CHECKED: "файл совпал", CHANGED: "Сервер отказал", UNKNOWN: "нет данных"};
+  const open = id => {
+    get("exchangeId").value = id;
+    return click("Open");
+  };
+  const saved = new Map();
+  context.localStorage = {setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key)};
+  const remembered = () => saved.get("prostranstvo_exchange");
+  const firstRow = () => get("exchangeResults").children[0]?.children;
+  const text = {CHECKED: "файл совпал", CHANGED: "Сервер отказал", UNKNOWN: "нет данных", APPROVED: "выдача одобрена"};
+  context.downloadFile = run("async () => {}");
+  async function send(actions) {
+    const jobs = [];
+    for (const action of actions) {
+      if (action === "*") {
+        // После старта кнопку обновления блокируют. Используем обработчик скачивания.
+        jobs.push(firstRow()[1].onclick({preventDefault() {}}));
+        await Promise.resolve(); // скрипт закончил downloadFile и запросил состояние
+      } else {
+        jobs.push(action === "+" ? click("New") : open(action));
+      }
+    }
+    return jobs;
+  }
 
   function reset(stage) {
     message.textContent = "";
@@ -24,8 +45,8 @@ module.exports = async function checkOrder({context, get, run, session, show}) {
   }
 
   function matches(id, stage, error) {
-    const row = get("exchangeResults").children[0]?.children;
-    return active() === id && get("exchangeId").value === id && message.textContent === error
+    const row = firstRow();
+    return active() === id && remembered() === id && message.textContent === error
       && row?.[1].href === "/api/exchange/file?id=" + id + "&request=3"
       && row[2].textContent.includes(text[stage]);
   }
@@ -49,7 +70,7 @@ module.exports = async function checkOrder({context, get, run, session, show}) {
               assert.equal(url, "/api/exchange?id=" + id);
               pending.push({resolve, reject, id});
             });
-            const jobs = actions.map(op => op === "*" ? click("Refresh") : open(op));
+            const jobs = await send(actions);
             assert.equal(pending.length, jobs.length);
             let id = "A", stage = initial, error = "", wrong = false, ok;
             for (const i of order) {
@@ -109,7 +130,7 @@ module.exports = async function checkOrder({context, get, run, session, show}) {
         if (fail) pending[0].reject(new Error("lost"));
         else pending[0].resolve(session("CHECKED", true, "B"));
         await old;
-        if (active() || get("exchangeResults").children.length || get("exchangeId").value || message.textContent) {
+        if (active() || firstRow() || remembered() || get("exchangeId").value || message.textContent) {
           errors.push("detach/" + action + "/" + fail);
         }
       }
@@ -119,7 +140,7 @@ module.exports = async function checkOrder({context, get, run, session, show}) {
       show(session("REQUESTED", false));
       const pending = delayed();
       context.confirm = () => true;
-      const approval = get("exchangeResults").children[0].children[1].onclick();
+      const approval = firstRow()[1].onclick();
       assert.equal(pending[0].url, "/api/exchange/approve");
       const next = open("B");
       pending[1].resolve(session("CHANGED", true, "B"));
@@ -135,7 +156,7 @@ module.exports = async function checkOrder({context, get, run, session, show}) {
       for (const [first, second] of [["B", "*"], ["B", "+"], ["+", "B"]]) {
         reset("CHECKED");
         const pending = delayed();
-        const jobs = [first, second].map(op => op === "*" ? click("Refresh") : op === "+" ? click("New") : open(op));
+        const jobs = await send([first, second]);
         for (const i of reverse ? [1, 0] : [0, 1]) {
           const id = {"+": "C", "*": "A", B: "B"}[[first, second][i]];
           pending[i].resolve(id === "C" ? {id, inputs: [], requests: [], started: false} : session("CHANGED", true, id));
@@ -145,6 +166,24 @@ module.exports = async function checkOrder({context, get, run, session, show}) {
           && !get("exchangeResults").children.length : matches("B", "CHANGED", "");
         if (!ok) errors.push(first + second + "/" + reverse);
       }
+    }
+    // Отмена, разрешённая операция и устаревшая кнопка при одинаковых номерах заявок.
+    for (const mode of ["cancel", "allow", "old"]) {
+      reset("CHECKED");
+      show(session("REQUESTED", false));
+      const button = firstRow()[1];
+      if (mode === "old") show(session("REQUESTED", false, "B"));
+      const calls = [];
+      context.confirm = () => mode !== "cancel";
+      context.api = async (url, body) => {
+        calls.push([url, body?.id, body?.request]);
+        return session("APPROVED");
+      };
+      await button.onclick();
+      if (mode === "allow") {
+        assert.deepEqual(calls, [["/api/exchange/approve", "A", 3], ["/api/exchange?id=A", undefined, undefined]]);
+        assert.ok(matches("A", "APPROVED", ""));
+      } else if (calls.length) errors.push(mode);
     }
     return errors;
   }
