@@ -119,11 +119,12 @@ class Trial:
         self._releases = releases
         self._pending = Fact(last_access is not None, proposed)
 
-    def commit(self) -> None:
-        # Один прогон даёт не более одного урока, независимо от опросов UI.
+    def commit(self, *, completed: bool = True) -> None:
+        # После ловушки остаются проверенные обращения и заявки. Повторный
+        # вызов не может превратить такое наблюдение в пример для прогноза.
         if self._fact is None and self._pending is not None:
             self._fact = self._pending
-            if self.forecast.targets:
+            if completed is True and self.forecast.targets:
                 self._remember(self._fact.accessed)
 
     def _release_for(self, session: str, key: Proposal) -> Release | None:
