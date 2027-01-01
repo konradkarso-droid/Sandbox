@@ -20,7 +20,7 @@ function get(id) {
   return elements.get(id);
 }
 const context = vm.createContext({
-  document: {getElementById: get, createElement: element, addEventListener() {}},
+  document: {querySelectorAll: () => [], getElementById: get, createElement: element, addEventListener() {}},
   location: {hash: ""}, URLSearchParams, setInterval() {},
 });
 const run = code => vm.runInContext(code, context);
@@ -30,7 +30,7 @@ const panel = get("forgeWatch");
 const row = () => get("exchangeResults").children[0].children;
 const status = () => row()[2].textContent;
 function session(stage, published = true, id = "A") {
-  return {id, started: true, requests: [{id: 3, name: "result.txt", size: 5, watch: {stage}, published}]};
+  return {id, started: true, ready: true, requests: [{id: 3, name: "result.txt", size: 5, watch: {stage}, published}]};
 }
 function show(job) {
   context.job = job;
@@ -78,6 +78,12 @@ async function check() {
   assert.equal(panel.classList.hidden, true);
   assert.match(status(), /поступила заявка/);
   assert.equal(row()[1].tag, "button");
+
+  // Штатные обработчики кнопок. Остальные части страницы в опыте не участвуют.
+  context.api = async () => ({models: [], own_agents: []});
+  run("applyLang = renderPresets = setAgent = pickScenario = setContour = () => {}; presetObj = () => ({})");
+  await run("init()");
+  await require("./watch_order.js")({context, get, run, session, show});
 }
 
 check().catch(error => { console.error(error); process.exitCode = 1; });

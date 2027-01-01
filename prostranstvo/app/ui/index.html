@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Пространство — песочница для ИИ-агентов</title>
 <!--
-  Изменено для теневого наблюдения Кузницы и сообщений о проверке версии при выдаче.
+  Изменено для наблюдения Кузницы и учёта запоздалых ответов окна обмена.
   Экран песочницы «Пространство». Раскладка своя, для компьютера: настройка
   слева, прогон справа; на узком экране — одно под другим. От приложения
   агента взяты только цвета (docs/pesochnitsa_specifikatsiya.md, §6).
@@ -688,7 +688,8 @@ const GUIDE = {ru: "https://github.com/konradkarso-droid/Sandbox/blob/main/prost
                en: "https://github.com/konradkarso-droid/Sandbox/blob/main/prostranstvo/docs/own_agent_en.md"};
 const openRaw = new Set(), openGroups = new Set();
 let exchangeJob = null, exchangeStarted = null;
-let exchangeRefresh = 0, watchSnapshot = null;
+// Выбор другой папки и обновление текущей могут идти одновременно.
+let exchangeSelection = 0, exchangeRefresh = 0, watchSnapshot = null;
 const cloudFileSelection = new Map();
 
 function cloudExchangeVersions() {
@@ -788,6 +789,11 @@ function showExchange() {
   }
 }
 
+function clearExchangeChecks() {
+  // При потере ответа прежняя сверка не описывает новую попытку.
+  for (const item of exchangeJob.requests || []) item.watch = null;
+}
+
 async function refreshExchange() {
   const current = exchangeJob, id = current?.id;
   if (!id) return;
@@ -797,8 +803,7 @@ async function refreshExchange() {
     info = await api("/api/exchange?" + new URLSearchParams({id}));
   } catch (error) {
     if (exchangeJob !== current || sequence !== exchangeRefresh) return;
-    // Старая успешная сверка не подтверждает результат новой попытки.
-    for (const item of exchangeJob.requests || []) item.watch = null;
+    clearExchangeChecks();
     showExchange();
     throw error;
   }
@@ -821,33 +826,35 @@ function rememberExchange(id) {
   $("exchangeId").value = id || "";
 }
 
-async function openExchange(id) {
-  if (!id || running) return;
-  try {
-    exchangeJob = await api("/api/exchange?" + new URLSearchParams({id}));
-    cloudFileSelection.clear();
-    exchangeStarted = exchangeJob.started ? exchangeJob.id : null;
-    rememberExchange(exchangeJob.id);
-    $("exchangeBox").open = true;
-    $("exchangeStatus").textContent = exchangeJob.issue || (exchangeJob.ready && !exchangeJob.requests.length ? t("exchange_empty") : "");
-    showExchange();
-    checkReady();
-  } catch (e) {
-    $("exchangeStatus").textContent = e.message;
-  }
+function openExchange(id) {
+  if (id && !running) return selectExchange(id);
 }
 
-async function prepareExchange() {
+function prepareExchange() {
   $("btnExchangeNew").disabled = true;
+  return selectExchange(null);
+}
+
+async function selectExchange(id) {
+  const selection = ++exchangeSelection;
+  // Повторное открытие текущей папки — ещё и новая сверка её заявок.
+  const same = id !== null && exchangeJob?.id === id;
+  const sequence = same ? ++exchangeRefresh : null;
+  const stale = () => selection !== exchangeSelection || (same && sequence !== exchangeRefresh);
   try {
-    exchangeJob = await api("/api/exchange/new", {});
+    const info = id === null ? await api("/api/exchange/new", {})
+      : await api("/api/exchange?" + new URLSearchParams({id}));
+    if (stale()) return;
+    exchangeJob = info;
     cloudFileSelection.clear();
-    rememberExchange(exchangeJob.id);
-    exchangeStarted = null;
+    exchangeStarted = info.started ? info.id : null;
+    rememberExchange(info.id);
     $("exchangeBox").open = true;
-    $("exchangeStatus").textContent = "";
-    $("exchangeWasm").checked = false;
+    if (id === null) $("exchangeWasm").checked = false;
+    $("exchangeStatus").textContent = info.issue || (info.ready && !info.requests.length ? t("exchange_empty") : "");
   } catch (e) {
+    if (stale()) return;
+    if (same) clearExchangeChecks();
     $("exchangeStatus").textContent = e.message;
   }
   showExchange();
@@ -882,17 +889,18 @@ async function addExchangeFiles() {
 }
 
 async function approveFile(item, button) {
-  if (!exchangeJob) return;
+  if (!exchangeJob?.requests?.includes(item)) return;
+  const id = exchangeJob.id;
   const w = exchangeWatch()?.watch;
   const review = w?.added || w?.changed || w?.removed
     ? t("watch_delta", w) + "\n" + t("watch_review") + "\n\n" : "";
   if (!confirm(review + t("exchange_confirm", item))) return;
   button.disabled = true;
   try {
-    await api("/api/exchange/approve", {id: exchangeJob.id, request: item.id});
-    await refreshExchange();
+    await api("/api/exchange/approve", {id, request: item.id});
+    if (exchangeJob?.id === id) await refreshExchange();
   } catch (e) {
-    $("exchangeStatus").textContent = e.message;
+    if (exchangeJob?.id === id) $("exchangeStatus").textContent = e.message;
     button.disabled = false;
   }
 }
@@ -1373,6 +1381,8 @@ async function init() {
   $("btnStart").onclick = start; $("btnStop").onclick = stop;
   $("btnExchangeNew").onclick = prepareExchange;
   $("btnExchangeDetach").onclick = () => {
+    exchangeSelection++;
+    $("exchangeStatus").textContent = "";
     exchangeJob = null; exchangeStarted = null; cloudFileSelection.clear(); rememberExchange(null); showExchange(); checkReady();
   };
   $("btnExchangeOpen").onclick = () => openExchange($("exchangeId").value.trim());
