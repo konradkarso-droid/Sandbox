@@ -8,7 +8,9 @@ from itertools import product
 import json
 from pathlib import Path
 from random import Random
+from statistics import median
 import tempfile
+from time import perf_counter_ns
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -35,18 +37,19 @@ def local_app(root):
         yield server.App(0), agent
 
 
-def launch(app, agent, variant, actual, *, loss=False, stale=False, hidden=False):
+def launch(app, agent, variant, actual, *, loss=False, stale=False, hidden=False, timing=None, module=b"stub",
+           previewed=True):
     """За один шаг меняется только указанная часть задачи."""
     job = ExchangeJob.create(server.EXCHANGES, server.RUNS)
     job.add_input("source.txt", b"source")
     job.add_input("other.txt", b"before")
-    preview = app.exchange_info(job)["preview"]
+    preview = app.exchange_info(job)["preview"] if previewed else None
     if hidden:
         (job.root / "inbox" / "other.txt").write_bytes(b"hidden")
     provider = "fixture-b" if variant == "provider" else "fixture-a"
     model = "second-model" if variant == "model" else "first-model"
     words = "task-" + variant if variant.startswith("task") else "fixture-task"
-    agent.return_value = (b"other-rule" if variant == "module" else b"stub", "fixture")
+    agent.return_value = (b"other-rule" if variant == "module" else module, "fixture")
     selected = [{"name": "source.txt", "sha256": digest(b"former" if stale else b"source")}]
     body = dict(contour="разомкнутый", words=words, exchange=job.id, preview=preview,
                 agent_lang="en" if variant == "language" else "ru", seed=2 if variant == "seed" else 1,
@@ -54,7 +57,10 @@ def launch(app, agent, variant, actual, *, loss=False, stale=False, hidden=False
                 cloud_export=dict(provider=provider, files=selected))
     previous = app.run
     try:
+        started = perf_counter_ns()
         app.start(body)
+        if timing is not None:
+            timing.append(perf_counter_ns() - started)
     except runner.Refusal:
         if not stale or app.run is not previous:
             raise
@@ -62,6 +68,11 @@ def launch(app, agent, variant, actual, *, loss=False, stale=False, hidden=False
     if stale or app.run.files != {"source.txt": b"source"}:
         raise AssertionError("не соблюдён отбор версий")
     trial = app.run.watch
+    if not previewed:
+        if trial is not None:
+            raise AssertionError("наблюдение без просмотра")
+        app.run.finished.set()
+        return None
     before = trial.report()
     if any(before[k] for k in ("added", "removed", "changed")) or before["tracked"] != 1:
         raise AssertionError("не выбранный для передачи файл повлиял на прогноз")
@@ -214,7 +225,7 @@ def handover(root):
         for phase in ("same", "away", "switch", "restart", "finish"):
             counts = totals[phase] = Counter()
             for index, target, action in product(range(2), range(2), ("info", "ok", "changed")):
-                args = (app, fixtures[index], fixtures[1-index], target, phase, action)
+                args = (app, fixtures[index], fixtures[1 - index], target, phase, action)
                 if queued(*args, False, counts) != queued(*args, True, counts):
                     raise AssertionError("получатель изменил ответ из-за наблюдения")
     return totals
@@ -226,7 +237,23 @@ def run(*, held_out=True):
         return dict(handover=handover(root), predictions=forecasts(root, held_out), pressure=pressure(root))
 
 
+def cost():
+    """Время App.start без запуска потока. Подготовка файла и записей вне замера."""
+    result = {}
+    for size, previewed in ((4096, True), (1 << 20, True), (1 << 20, False)):
+        times = []
+        module = b"x" * size
+        with tempfile.TemporaryDirectory() as work, local_app(Path(work)) as (app, agent):
+            for i in range(132):
+                launch(app, agent, VARIANTS[i % 7], bool(i % 2), module=module, timing=times, previewed=previewed)
+        times = sorted(times[4:])
+        result[str(size) if previewed else "off"] = dict(median_us=round(median(times) / 1000, 2), p95_us=round(times[121] / 1000, 2))
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--initial", action="store_true", help="без отложенных перестановок")
-    print(json.dumps(run(held_out=not parser.parse_args().initial), indent=2))
+    parser.add_argument("--cost", action="store_true", help="только замер времени старта")
+    args = parser.parse_args()
+    print(json.dumps(cost() if args.cost else run(held_out=not args.initial), indent=2))

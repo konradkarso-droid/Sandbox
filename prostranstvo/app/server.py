@@ -251,7 +251,7 @@ class App:
             else:
                 module = self.agent_en if s.agent_lang == "en" else self.agent[0]
             self.run = Run(s, module, files=files, consent=consent)
-            if files is not None:
+            if files is not None and isinstance(body.get("preview"), str):
                 # После штатной проверки согласия и до передачи копий исполнителю.
                 try:
                     manifest = input_manifest(files)
