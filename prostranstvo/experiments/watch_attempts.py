@@ -7,7 +7,10 @@ from contextlib import contextmanager, ExitStack
 from itertools import permutations, product
 import json
 from pathlib import Path
+from statistics import median
 import tempfile
+from time import perf_counter_ns
+import tracemalloc
 from unittest.mock import patch
 
 from app import checkpoint
@@ -115,6 +118,8 @@ def scenarios(held_out):
         yield "approve/" + mode, target, mode, (("CHECKED", "ok"),)
     for target, initial, lost in product(range(2), STAGES, MISSING):
         yield "lost/" + lost, target, "ok", ((initial, "ok"), ("CHECKED", lost))
+    for target, initial in product(range(2), STAGES):
+        yield "combined", target, "ok", ((initial, "ok"), ("CHECKED", "combined"))
     if held_out:
         events = (("CHECKED", "ok"), ("CHANGED", "ok"), ("CHANGED", "silent"), ("CHECKED", "source"))
         for target, order in product(range(2), permutations(events)):
@@ -168,15 +173,17 @@ def episode(fixture, target, approval, events, enabled, counts):
     for stage, mode in events:
         data = PAYLOADS[target if stage == "CHECKED" else 1 - target]
         out.write_bytes(data)
-        with missing(paths.get(mode)), fault(trial, mode if mode in FAULTS else "ok", other):
+        loss = "source" if mode == "combined" else mode
+        issue = "double" if mode == "combined" else mode
+        with missing(paths.get(loss)), fault(trial, issue if issue in FAULTS else "ok", other):
             try:
                 result = reopen().download(ident)
             except (OSError, ValueError) as error:
-                if mode not in MISSING and (stage != "CHANGED" or str(error) != "выданный файл изменился"):
+                if loss not in MISSING and (stage != "CHANGED" or str(error) != "выданный файл изменился"):
                     raise
                 answers.append((type(error).__name__, str(error)))
             else:
-                if mode in MISSING or stage != "CHECKED" or result != ("result.txt", data):
+                if loss in MISSING or stage != "CHECKED" or result != ("result.txt", data):
                     raise AssertionError("неожиданная выдача")
                 answers.append(result)
         check(stage if mode == approval == "ok" else "UNKNOWN")
@@ -202,7 +209,33 @@ def run(*, held_out=True):
     return totals
 
 
+def cost():
+    """Только исправная передача события. Файлы и проверки получателя вне таймера."""
+    with tempfile.TemporaryDirectory() as work:
+        job, _, start = sample(Path(work))
+        job.watch = start(True)
+        request = job._paid_requests()[0]
+        job.approve(request["seq"])
+        stages = STAGES * 2048
+
+        def measure():
+            begin = perf_counter_ns()
+            for stage in stages:
+                job._observe(request, stage)
+            return (perf_counter_ns() - begin) / len(stages)
+
+        measure()
+        times = [measure() for _ in range(11)]
+        tracemalloc.start()
+        measure()
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        return dict(median_ns=round(median(times)), peak_python_bytes=peak)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--initial", action="store_true", help="без отложенной серии")
-    print(json.dumps(run(held_out=not parser.parse_args().initial), indent=2))
+    parser.add_argument("--cost", action="store_true", help="только стоимость записи наблюдения")
+    args = parser.parse_args()
+    print(json.dumps(cost() if args.cost else run(held_out=not args.initial), indent=2))
