@@ -1,4 +1,4 @@
-# Изменено для разделения истории проверенных наблюдений по задачам и адресатам.
+# Изменено для разделения истории проверенных наблюдений по задачам, адресатам и целям чтения.
 """Теневой часовой Кузницы. Наблюдение за входом, оплаченными обращениями и выдачей.
 
 Зеркало повторяет четыре исхода RepairMirror.Check. Память ограничена
@@ -12,12 +12,12 @@ from dataclasses import dataclass, replace
 import secrets
 from typing import Callable, Iterable
 
-from env.exchange import digest
+from env.exchange import digest, pack_json
 
 PREVIEWS = 32
 WINDOW = 12
 HISTORIES = 8  # Прежний максимум сочетаний трёх двоичных признаков.
-HistoryKey = tuple[bool, bool, bool, bytes | None]
+HistoryKey = tuple[bool, bool, bool, bytes | None, str]
 Versions = tuple[tuple[str, str], ...]
 
 
@@ -238,7 +238,10 @@ class Watch:
         # При изменении следим только за новыми версиями. Без изменений
         # отдельно измеряем фон обращений ко всему входу.
         targets = drift if drift or removed else set(range(1, len(current) + 1))
-        history_key = cloud, custom, bool(drift), scope
+        # Номера действуют только внутри снимка. Сравниваем наборы целей
+        # по отпечаткам имён в порядке input_manifest, без версий и соседей.
+        names = [current[i - 1][0] for i in sorted(targets)]
+        history_key = cloud, custom, bool(drift), scope, digest(pack_json(names))
         history = self._history.get(history_key, ())
         forecast = Forecast(manifest, frozenset(targets), len(added), len(changed),
                             removed, len(history), predict(history) if targets else None)
