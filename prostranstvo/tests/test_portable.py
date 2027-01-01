@@ -250,7 +250,7 @@ with locked(sys.argv[1], 1185376, sys.argv[2], lambda: None) as handle:
                             sample, build_probe.TEST_GGUF[1]], cwd=image, check=True, timeout=90)
 
 
-# Переносимая проверка Часового дополнена разделением истории задач.
+# Переносимая проверка Часового дополнена разделением истории задач и целей чтения.
 class WatchPortableTest(unittest.TestCase):
     def test_missed_release_is_local_to_one_verified_request(self):
         from app.forge_watch import Proposal, Watch
@@ -351,6 +351,57 @@ class WatchPortableTest(unittest.TestCase):
         finish(HISTORIES)
         self.assertEqual(trial(1).forecast.samples, 0)
         self.assertEqual(trial(0).forecast.samples, WINDOW)
+
+    def test_forecast_follows_target_sets_in_mixed_streams(self):
+        from experiments.watch_targets import series
+
+        expected = {"switch": (24, 12, 4, 8), "unique": (24, 0, 0, 24),
+                    "selected": (20, 8, 0, 12), "changed": (20, 8, 0, 12),
+                    "mixed": (672, 546, 0, 126), "uniform": (672, 546, 0, 126)}
+        report = series()
+        self.assertEqual(set(report), set(expected))
+        for group, result in report.items():
+            with self.subTest(group=group):
+                self.assertEqual((result["wrong_size"], result["wrong_guess"]), (0, 0))
+                self.assertEqual(tuple(result[k] for k in ("sessions", "match", "miss", "abstain")),
+                                 expected[group])
+
+    def test_target_history_survives_renumbering_but_not_eviction(self):
+        from app import forge_watch as fw
+        from env.exchange import digest, input_manifest, pack_json
+
+        watch = fw.Watch()
+
+        def start(index, version):
+            name = f"target-{index}"
+            before = {name: b"old"}
+            if version % 2:
+                before["earlier"] = b"stable"
+            key = watch.preview("job", fw.versions(input_manifest(before)))
+            current = input_manifest({**before, name: bytes([version])})
+            return watch.begin("job", key, fw.versions(current), digest(pack_json(current)),
+                               cloud=False, custom=False)
+
+        def finish(index, version):
+            trial = start(index, version)
+            trial.observe((trial.forecast.manifest,), [("инструмент", "files.search", 1 + version % 2)])
+            trial.commit()
+            self.assertIs(trial.report()["actual"], True)
+
+        for version in range(3):
+            finish(0, version)
+        for index in range(1, fw.HISTORIES):
+            finish(index, 0)
+        for index, missing in enumerate((True, False)):
+            failed = start(fw.HISTORIES + index, 1)
+            failed.observe(() if missing else (start(0, 1).forecast.manifest,), [])
+            failed.commit()
+            self.assertFalse(failed.report()["verified"])
+        self.assertEqual(start(0, 3).forecast.samples, 3)
+        self.assertIs(start(0, 3).forecast.expected, True)
+        finish(fw.HISTORIES, 0)
+        self.assertEqual(start(0, 3).forecast.samples, 0)
+        self.assertEqual(start(1, 3).forecast.samples, 1)
 
     def test_paired_watch_observations(self):
         from experiments import watch_offline as lab

@@ -27,6 +27,13 @@ class WatchCycleTest(unittest.TestCase):
         self.assertEqual(report["pressure"], dict(after_loss=(3, True), cold=128, slots=8,
                                                   returned=(0, None), restart=(0, None)))
 
+    def test_target_changes_preserve_consent_and_the_selected_snapshot(self):
+        from experiments.watch_targets import paired
+
+        counts = paired()
+        self.assertEqual(counts, {"sessions": 40, "refused": 40, "match": 16, "miss": 0, "abstain": 24,
+                                  "wrong_size": 0, "wrong_guess": 0})
+
     def test_no_scope_before_consent_or_without_preview(self):
         from experiments.watch_cycle import launch, local_app
 
