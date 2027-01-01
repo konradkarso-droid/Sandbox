@@ -500,7 +500,10 @@ class Run(threading.Thread):
                         self.notes.append({"code": "host_crash", "why": f"не сохранён отчёт обмена: {exc}"})
             if self.watch is not None and self.state == "готово" and not self.stop_requested:
                 try:
-                    self.watch.commit()
+                    # И27 допускает ловушку. Для обучения нужен завершённый
+                    # запуск первого контура, у второго нет доступа к обмену.
+                    outcomes = self.result["contours"][1]["outcome"]
+                    self.watch.commit(completed=outcomes == [("завершён", "")])
                 except Exception:
                     self.watch = None
             self.finished.set()
