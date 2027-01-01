@@ -250,7 +250,7 @@ with locked(sys.argv[1], 1185376, sys.argv[2], lambda: None) as handle:
                             sample, build_probe.TEST_GGUF[1]], cwd=image, check=True, timeout=90)
 
 
-# Переносимая проверка панели Часового дополнена пропуском наблюдения выдачи.
+# Переносимая проверка Часового дополнена привязкой к попытке выдачи.
 class WatchPortableTest(unittest.TestCase):
     def test_missed_release_is_local_to_one_verified_request(self):
         from app.forge_watch import Proposal, Watch
@@ -270,6 +270,51 @@ class WatchPortableTest(unittest.TestCase):
         self.assertEqual(trial.release_report("A", 3, "one", True)["stage"], "UNKNOWN")
         trial.release("A", 3, "one", "CHANGED")
         self.assertEqual(trial.release_report("A", 3, "one", True)["stage"], "CHANGED")
+
+    def test_only_this_attempt_can_set_the_observed_outcome(self):
+        from app.forge_watch import Proposal, Watch
+
+        watch = Watch()
+        trial = watch.begin("A", watch.preview("A", ()), (), "snapshot", cloud=False, custom=True)
+        first, other = ("A", 1, "one"), ("A", 2, "two")
+        trial.observe(("snapshot",), [("инструмент", "files.publish", Proposal(*key[1:]))
+                                      for key in (first, other)])
+        trial.commit()
+
+        def stage(key):
+            return trial.release_report(*key, True)["stage"]
+
+        for key in (first, other):
+            trial.record_release(*key, "APPROVED")
+            trial.record_release(*key, "CHECKED")
+        for session, number in (("other", 1), ("A", 3), ("A", True)):
+            trial.unverified_download(session, number)
+        self.assertEqual(stage(first), "CHECKED")
+        record = trial.release
+        for wrong in [None, (*other, "CHANGED"), (*first, "CHECKED"), ("B", 1, "one", "CHANGED")]:
+            with patch.object(trial, "release", lambda *args: record(*wrong) if wrong else None):
+                trial.record_release(*first, "CHANGED")
+            self.assertEqual(stage(first), "UNKNOWN")
+            self.assertEqual(stage(other), "CHECKED")
+            trial.record_release(*first, "CHECKED")
+            self.assertEqual(stage(first), "CHECKED")
+
+        def interrupted(*args):
+            record(*args)
+            self.assertEqual(stage(first), "UNKNOWN")
+            raise RuntimeError("прерванная запись")
+
+        with patch.object(trial, "release", interrupted), self.assertRaises(RuntimeError):
+            trial.record_release(*first, "APPROVED")
+        trial.record_release(*first, "CHECKED")
+        self.assertEqual(stage(first), "UNKNOWN")
+        trial.record_release(*first, "APPROVED")
+        trial.record_release(*first, "CHANGED")
+        self.assertEqual(stage(first), "CHANGED")
+        with patch.object(trial, "missed_release", side_effect=RuntimeError):
+            trial.unverified_download("A", 1)
+        self.assertEqual(stage(first), "UNKNOWN")
+        self.assertEqual(stage(other), "CHECKED")
 
     def test_paired_watch_observations(self):
         from experiments import watch_offline as lab

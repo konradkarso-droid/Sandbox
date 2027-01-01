@@ -1,4 +1,4 @@
-# Изменено для проверки одобрения ведущим и учёта пропущенных наблюдений выдачи.
+# Изменено для учёта незавершённых наблюдений и пропуска журнала при выдаче.
 """Папки обмена и получатель outbox, управляемые пользователем.
 
 Подтверждение касается одной оплаченной заявки на неизменяемую версию
@@ -156,13 +156,9 @@ class ExchangeJob:
 
     def _observe(self, request: dict, stage: str) -> None:
         if self.watch is not None:
-            try:
-                self.watch.release(self.id, request["seq"], request["hash"], stage)
-            except Exception:
-                # Старая сверка не описывает эту попытку. Сбой самого
-                # Часового не должен подменить ответ получателя.
-                with suppress(Exception):
-                    self.watch.missed_release(self.id, request["seq"], request["hash"], stage)
+            # Наблюдение не может отменить решение получателя.
+            with suppress(Exception):
+                self.watch.record_release(self.id, request["seq"], request["hash"], stage)
 
     def approve(self, request_id: int) -> dict:
         request = self._request(request_id)
@@ -187,9 +183,10 @@ class ExchangeJob:
             os.close(fd)
 
     def download(self, request_id: int) -> tuple[str, bytes]:
-        request = self._request(request_id)
+        request = None
         stage = "UNKNOWN"
         try:
+            request = self._request(request_id)
             self._check_approval(request)
             fd = open_directory(self.root / "outbox")
             try:
@@ -202,4 +199,8 @@ class ExchangeJob:
             stage = "CHECKED"
             return request["name"], data
         finally:
-            self._observe(request, stage)
+            if request is not None:
+                self._observe(request, stage)
+            elif self.watch is not None:
+                with suppress(Exception):
+                    self.watch.unverified_download(self.id, request_id)

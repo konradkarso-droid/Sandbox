@@ -1,4 +1,4 @@
-# Изменено для сопоставления заявок, одобрений и пропусков проверки скачивания.
+# Изменено для привязки наблюдения к попытке одобрения или скачивания.
 """Теневой часовой Кузницы. Наблюдение за входом, оплаченными обращениями и выдачей.
 
 Зеркало повторяет четыре исхода RepairMirror.Check. Память ограничена
@@ -31,6 +31,16 @@ class Release:
     after: str | None
     approved: bool = False
     stage: str = "REQUESTED"
+
+    def missed(self, stage: str) -> Release:
+        return Release(self.after, approved=self.approved and stage != "APPROVED", stage="UNKNOWN")
+
+
+@dataclass
+class _Recording:
+    key: Proposal
+    stage: str
+    result: Release | None = None
 
 
 Event = tuple[str, str | None, int | Proposal | None]
@@ -81,6 +91,7 @@ class Trial:
     def __init__(self, session: str, forecast: Forecast, history: deque[bool]):
         self._session = session
         self._releases: dict[Proposal, Release] = {}
+        self._recording: _Recording | None = None
         self.forecast = forecast
         self._history = history
         self._pending: Fact | None = None
@@ -118,17 +129,47 @@ class Trial:
             return None
         return self._releases.get(key)
 
+    def record_release(self, session: str, request: int, journal: str, stage: str) -> None:
+        # Вызовы получателя сериализованы app.lock. Для каждой попытки нужен
+        # собственный результат, даже если итог совпадает с предыдущим.
+        key = Proposal(request, journal)
+        item = self._release_for(session, key)
+        if item is None:
+            return
+        pending = _Recording(key, stage)
+        self._releases[key] = item.missed(stage)
+        self._recording = pending
+        try:
+            self.release(session, request, journal, stage)
+            if pending.result is not None:
+                self._releases[key] = pending.result
+        finally:
+            self._recording = None
+
     def release(self, session: str, request: int, journal: str, stage: str) -> None:
         key = Proposal(request, journal)
         item = self._release_for(session, key)
         if item is None:
             return
         if stage == "APPROVED":
-            self._releases[key] = replace(item, approved=True, stage=stage)
+            result = replace(item, approved=True, stage=stage)
         else:
             # Часовой мог пропустить одобрение. Не восстанавливаем его задним числом.
             outcome = stage if item.approved and stage in ("CHECKED", "CHANGED") else "UNKNOWN"
-            self._releases[key] = replace(item, stage=outcome)
+            result = replace(item, stage=outcome)
+        if self._recording is None:
+            self._releases[key] = result
+        elif (key, stage) == (self._recording.key, self._recording.stage):
+            self._recording.result = result
+
+    def unverified_download(self, session: str, request: int) -> None:
+        # При недоступном журнале нет подтверждённого отпечатка. По номеру
+        # в том же сеансе можно лишь снять прежнюю сверку, не подтвердить новую.
+        if type(request) is not int or session != self._session or self._fact is None:
+            return
+        for key, item in self._releases.items():
+            if key.request == request:
+                self._releases[key] = item.missed("UNKNOWN")
 
     def missed_release(self, session: str, request: int, journal: str, stage: str) -> None:
         # Не повторяем сбойную запись. Пропуск скачивания не отменяет уже
@@ -136,8 +177,7 @@ class Trial:
         key = Proposal(request, journal)
         item = self._release_for(session, key)
         if item is not None:
-            approved = item.approved and stage != "APPROVED"
-            self._releases[key] = Release(item.after, approved=approved, stage="UNKNOWN")
+            self._releases[key] = item.missed(stage)
 
     def release_report(self, session: str, request: int, journal: str, published: bool) -> dict:
         item = self._release_for(session, Proposal(request, journal))
