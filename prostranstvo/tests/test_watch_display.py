@@ -1,7 +1,8 @@
-"""Окно обмена с искусственным прогоном Wasm на локальном HTTP-сервере."""
+"""Проверка окна с искусственным прогоном Wasm дополнена пропуском наблюдения."""
 import http.server
 import os
 import threading
+from unittest.mock import patch
 
 import pytest
 
@@ -81,6 +82,15 @@ def test_watch_display(browser, tmp_path, monkeypatch, mode):
             # Длина прежняя. Подмена второй версией видна только при сверке байтов.
             output = job.root / "outbox" / f"{first['id']}-result.txt"
             output.write_bytes(b"world")
+            if enabled:
+                # Пропущен только результат Часового. Получатель по-прежнему сообщает отказ.
+                with patch.object(job.watch, "release", side_effect=RuntimeError("пропуск наблюдения")):
+                    with page.expect_response("**/api/exchange?*"):
+                        rows.first.locator("a").click()
+                assert messages.pop() == "выданный файл изменился"
+                expect(rows.first).to_contain_text(unknown)
+                expect(rows.first).not_to_contain_text("файл совпал")
+                expect(rows.last).to_contain_text(requested)
             with page.expect_response("**/api/exchange?*"):
                 rows.first.locator("a").click()
             assert messages == ["выданный файл изменился"]

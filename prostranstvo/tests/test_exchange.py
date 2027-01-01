@@ -361,7 +361,7 @@ def test_search_is_paid_and_uses_the_input_snapshot(tmp_path):
     assert run["laws"]["И35р"][0] != BROKEN
 
 
-# Изменено для проверки теневого наблюдения Кузницы на настоящем журнале Wasm.
+# Изменено для проверки наблюдений Кузницы и их пропусков на настоящем журнале Wasm.
 @pytest.mark.parametrize("condition", ["ok", "stale", "broken", "mismatch", "failed", "save_error", "stopped"])
 def test_shadow_uses_only_verified_journal_and_never_approves(tmp_path, monkeypatch, condition):
     from app import forge_watch, runner
@@ -541,6 +541,7 @@ def test_boundary_same_size_in_and_out(tmp_path, monkeypatch, mode):
         assert row["actual"] and row["verified"]
     if mode == "failed":
         monkeypatch.setattr(job.watch, "release", lambda *args: 1 / 0)
+        monkeypatch.setattr(job.watch, "missed_release", lambda *args: 1 / 0)
         monkeypatch.setattr(job.watch, "release_report", lambda *args: 1 / 0)
 
     def verify(expected):
@@ -565,6 +566,65 @@ def test_boundary_same_size_in_and_out(tmp_path, monkeypatch, mode):
     with pytest.raises(ValueError, match="другой файл"):
         job.approve(ident)
     assert output.read_bytes() == b"world"
+
+
+def test_boundary_missed_download_never_reuses_previous_result(tmp_path, monkeypatch):
+    app, job = boundary_session(tmp_path, monkeypatch, mode="changed", two=True)
+    first, other = (item["id"] for item in job.info()["requests"])
+    output = job.root / "outbox" / job.approve(first)["name"]
+    job.approve(other)
+    assert job.download(other) == ("result.txt", b"world")
+    summary = app.run.progress()["watch"]
+
+    def check(stage):
+        # Сервер создаёт новый объект ExchangeJob для каждого запроса.
+        one, two = app.exchange_info(app.exchange_job(job.id))["requests"]
+        assert one["published"] and two["published"]
+        assert one["watch"] == {"after": "files.read", "stage": stage}
+        assert two["watch"] == {"after": "files.read", "stage": "CHECKED"}
+        assert app.run.progress()["watch"] == summary
+
+    def missed(*args):
+        raise RuntimeError("пропуск наблюдения")
+
+    assert job.download(first) == ("result.txt", b"hello")
+    check("CHECKED")
+    output.write_bytes(b"world")
+    with monkeypatch.context() as outage:
+        outage.setattr(job.watch, "release", missed)
+        with pytest.raises(ValueError, match="выданный файл изменился"):
+            job.download(first)
+    check("UNKNOWN")
+    with pytest.raises(ValueError, match="выданный файл изменился"):
+        job.download(first)
+    check("CHANGED")
+    output.write_bytes(b"hello")
+    with monkeypatch.context() as outage:
+        outage.setattr(job.watch, "release", missed)
+        assert job.download(first) == ("result.txt", b"hello")
+    check("UNKNOWN")
+    assert job.download(first) == ("result.txt", b"hello")
+    check("CHECKED")
+
+
+def test_boundary_partial_approval_observation_cannot_be_rebuilt_from_receipt(tmp_path, monkeypatch):
+    _, job = boundary_session(tmp_path, monkeypatch)
+    ident = job.info()["requests"][0]["id"]
+    record = job.watch.release
+
+    def interrupted(*args):
+        record(*args)
+        raise RuntimeError("прерванная запись")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(job.watch, "release", interrupted)
+        receipt = job.approve(ident)
+    assert job.download(ident) == ("result.txt", b"hello")
+    item, = job.info()["requests"]
+    assert item["published"] and item["watch"]["stage"] == "UNKNOWN"
+    assert job.approve(ident) == receipt
+    assert job.download(ident) == ("result.txt", b"hello")
+    assert job.info()["requests"][0]["watch"]["stage"] == "CHECKED"
 
 
 def test_boundary_same_session_two_versions_and_restart(tmp_path, monkeypatch):

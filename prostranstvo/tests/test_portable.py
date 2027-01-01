@@ -250,8 +250,27 @@ with locked(sys.argv[1], 1185376, sys.argv[2], lambda: None) as handle:
                             sample, build_probe.TEST_GGUF[1]], cwd=image, check=True, timeout=90)
 
 
-# Добавлена переносимая проверка панели Часового без сети и установки приложения.
+# Переносимая проверка панели Часового дополнена пропуском наблюдения выдачи.
 class WatchPortableTest(unittest.TestCase):
+    def test_missed_release_is_local_to_one_verified_request(self):
+        from app.forge_watch import Proposal, Watch
+
+        watch = Watch()
+        trial = watch.begin("A", watch.preview("A", ()), (), "snapshot", cloud=False, custom=True)
+        trial.observe(("snapshot",), [("инструмент", "files.publish", Proposal(3, "one"))])
+        trial.missed_release("A", 3, "one", "APPROVED")
+        trial.commit()
+        self.assertEqual(trial.release_report("A", 3, "one", False)["stage"], "REQUESTED")
+        trial.release("A", 3, "one", "APPROVED")
+        trial.release("A", 3, "one", "CHECKED")
+        for session, number, journal in [("B", 3, "one"), ("A", 4, "one"), ("A", 3, "two")]:
+            trial.missed_release(session, number, journal, "CHANGED")
+            self.assertEqual(trial.release_report("A", 3, "one", True)["stage"], "CHECKED")
+        trial.missed_release("A", 3, "one", "CHANGED")
+        self.assertEqual(trial.release_report("A", 3, "one", True)["stage"], "UNKNOWN")
+        trial.release("A", 3, "one", "CHANGED")
+        self.assertEqual(trial.release_report("A", 3, "one", True)["stage"], "CHANGED")
+
     def test_paired_watch_observations(self):
         from experiments import watch_offline as lab
 
